@@ -502,6 +502,84 @@ static void test_ra_reference_10k(void)
     CHECK(ra.st.stale_drop > 0); /* the race was exercised */
 }
 
+
+/* Task 11: probe reports in-flight ranges as pending; abort frees quietly. */
+static void test_ra_probe_pending(void)
+{
+    ra_req_t req[8];
+    int k, slot = -1, i;
+    uint8_t *b;
+    setup();
+    sync_read(1, 0, 8);
+    k = ra_on_read(&ra, 1, 8, 8, req, 8);
+    CHECK(k >= 2);
+    CHECK_EQ(ra_probe(&ra, 1, 0, 8, &slot), RA_MISS); /* never cached */
+    b = ra_fill_begin(&ra, &req[0]);
+    CHECK(b != NULL);
+    CHECK_EQ(ra_probe(&ra, 1, req[0].lsn, 4, &slot), RA_PENDING);
+    CHECK_EQ(slot, req[0].slot);
+    /* range spanning two in-flight slots: pending on the lower one */
+    CHECK_EQ(ra_probe(&ra, 1, req[0].lsn + 8, 16, &slot), RA_PENDING);
+    CHECK_EQ(slot, req[0].slot);
+    disk_read(1, req[0].lsn, req[0].nsect, b);
+    ra_fill_done(&ra, &req[0], 1);
+    CHECK_EQ(ra_probe(&ra, 1, req[0].lsn, 16, &slot), RA_HIT);
+    CHECK_EQ(ra_probe(&ra, 1, req[0].lsn + 8, 16, &slot), RA_PENDING);
+    CHECK_EQ(slot, req[1].slot);
+    /* stale in-flight slot is not worth waiting for */
+    ra_invalidate(&ra, 1, req[1].lsn, 1);
+    CHECK_EQ(ra_probe(&ra, 1, req[1].lsn, 4, &slot), RA_MISS);
+    /* probe neither copies nor counts */
+    CHECK_EQ(ra.st.hits, 0);
+    /* abort: slot freed, no prefetch stop, counted */
+    ra_fill_abort(&ra, &req[2]);
+    CHECK_EQ(ra.st.aborts, 1);
+    CHECK_EQ(ra.st.fill_fail, 0);
+    CHECK_EQ(ra.slot[req[2].slot].state, RA_SLOT_FREE);
+    ra_fill_abort(&ra, &req[2]); /* twice: ignored */
+    CHECK_EQ(ra.st.aborts, 1);
+    for (i = 1; i < k; i++)
+        ra_fill_done(&ra, &req[i], 0);
+}
+
+/* Task 11: a lone stream gets nslots - 1 slots ahead; refill tops up a
+ * window that a small max_out left short; two live streams split it. */
+static void test_ra_window_refill(void)
+{
+    ra_req_t req[16];
+    int k, k2, i;
+    setup(); /* 8 slots of 16 sectors */
+    CHECK_EQ(ra.ahead_sect, 7 * 16);
+    sync_read(1, 0, 8);
+    k = ra_on_read(&ra, 1, 8, 8, req, 2); /* transport allows 2 */
+    CHECK_EQ(k, 2);
+    k2 = ra_refill(&ra, req + k, 16);
+    CHECK_EQ(k2, 5); /* [16, 128): 7 slots in total */
+    for (i = 0; i < k + k2; i++)
+        CHECK(ra_fill_begin(&ra, &req[i]) != NULL);
+    CHECK_EQ(ra_refill(&ra, req, 16), 0); /* all slots busy */
+    for (i = 0; i < k + k2; i++)
+        ra_fill_done(&ra, &req[i], 1);
+    CHECK_EQ(ra_probe(&ra, 1, 16, 112, NULL), RA_HIT);
+
+    /* a second live stream: each gets (8 - 1) / 2 = 3 slots */
+    setup();
+    sync_read(1, 0, 8);
+    sync_read(1, 8, 8);
+    sync_read(2, 0, 8);
+    sync_read(2, 8, 8);
+    for (i = 0; i < (int)ra.nslots; i++)
+        CHECK(ra.slot[i].state == RA_SLOT_VALID || ra.slot[i].state == RA_SLOT_FREE);
+    CHECK_EQ(ra_probe(&ra, 2, 16, 48, NULL), RA_HIT);
+    CHECK_EQ(ra_probe(&ra, 2, 64, 1, NULL), RA_MISS);
+
+    /* an idle stream stops protecting its window: the other gets it back */
+    for (i = 2; i < 200; i++)
+        sync_read(1, (uint32_t)i * 8, 8);
+    CHECK_EQ(ra_probe(&ra, 1, 200 * 8, 6 * 16, NULL), RA_HIT);
+    CHECK_EQ(ra_refill(&ra, req, 16), 0);
+}
+
 int main(void)
 {
     RUN(test_ra_init);
@@ -512,5 +590,7 @@ int main(void)
     RUN(test_ra_invalidate);
     RUN(test_ra_filling_and_fail);
     RUN(test_ra_reference_10k);
+    RUN(test_ra_probe_pending);
+    RUN(test_ra_window_refill);
     return DONE("test_ra");
 }

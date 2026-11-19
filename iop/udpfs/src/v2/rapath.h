@@ -1,0 +1,127 @@
+/*
+ * fhi read path (Task 11): demand reads through the read-ahead ring with
+ * pipelined prefetches. Pure C, no IOP headers: the IOP glue
+ * (udpfs_fhi.c) and the host harness (tests/integration) inject the
+ * transport, the lock and the prefetch-thread wake-ups through rp_ops_t,
+ * so both run exactly this code.
+ *
+ * Units: rp_read/rp_write take 512-byte sectors (the fhi interface).
+ * Reads that are whole 2048-byte sectors (sector and count multiples of 4,
+ * which is every cdvdman read) go through the ring; others read directly.
+ *
+ * Threads:
+ *   - demand: rp_read / rp_write (cdvdman prio 8, mcemu, ...).
+ *   - worker: rp_worker_step in a loop (the prefetch thread, prio 7).
+ * All ra calls happen with ops.lock held (ra is not thread-safe). The lock
+ * is never held across a network wait. Whoever collects a prefetch's
+ * reply (ops.wait returned a result) calls ra_fill_done for it, so a fill
+ * is completed exactly once and only after the transport released its
+ * buffer: the worker for the oldest fill, or a demand read that found its
+ * range in flight (RA_PENDING) and waited on that fill itself.
+ */
+#ifndef UDPFS_V2_RAPATH_H
+#define UDPFS_V2_RAPATH_H
+
+#include <stdint.h>
+#include "ra.h"
+
+/* ops.wait results besides a reply length >= 0. */
+#define RP_ETIMEDOUT (-1001) /* timeout_ms elapsed; request still posted */
+#define RP_EGONE     (-1002) /* id unknown: its reply was collected by another thread */
+/* rp_read results. */
+#define RP_ERLIM     (-1003) /* read gave up after rlim */
+#define RP_EIO       (-1004) /* bad reply / transport error */
+
+typedef struct
+{
+    void *ctx;
+    /* Transport (non-mutating requests). post: reply data into buf (cap
+     * bytes), reply app header into rhdr; 0 + *id or < 0. send: request
+     * header only (no data); 0 or < 0. wait: blocks for the reply of id up
+     * to timeout_ms (0 = forever): reply length >= 0 (*rhl = header bytes),
+     * RP_ETIMEDOUT, RP_EGONE, or another error < 0 (request finished with
+     * an error, e.g. session lost). A result other than RP_ETIMEDOUT
+     * releases the buffers. cancel: abandon id; on return nothing writes
+     * into its buffers any more. */
+    int (*post)(void *ctx, void *buf, uint32_t cap, void *rhdr, uint32_t rhcap, uint32_t *id);
+    int (*send)(void *ctx, uint32_t id, const void *hdr, uint32_t hlen);
+    int (*wait)(void *ctx, uint32_t id, uint32_t timeout_ms, uint32_t *rhl);
+    int (*cancel)(void *ctx, uint32_t id);
+    /* Mutating block write (R13, never gives up): 512-byte sectors.
+     * Returns sectors written or < 0. */
+    int (*bwrite)(void *ctx, int32_t handle, uint32_t sector, const void *buf, uint32_t count);
+    /* Sleeping lock around engine state (IOP: semaphore). */
+    void (*lock)(void *ctx);
+    void (*unlock)(void *ctx);
+    /* Worker wake-up: idle blocks until kick (may return early). */
+    void (*kick)(void *ctx);
+    void (*idle)(void *ctx);
+    uint32_t (*now_ms)(void *ctx);
+    /* Optional test hook: ring memory [buf, buf+len) becomes writable by
+     * the transport (armed = 1, before post) or must no longer be written
+     * (armed = 0, right before ra_fill_done/ra_fill_abort). */
+    void (*fill_mark)(void *ctx, const void *buf, uint32_t len, int armed);
+} rp_ops_t;
+
+typedef struct
+{
+    uint32_t reads, ring_reads;   /* demand reads; whole-2048 ones */
+    uint32_t hits;                /* served from the ring at once */
+    uint32_t pending_hits;        /* served from the ring after waiting for a fill */
+    uint32_t pending_waits;       /* waits on in-flight fills */
+    uint32_t direct;              /* demand reads sent to the server */
+    uint32_t pf_issued, pf_ok, pf_fail, pf_nobuf;
+    uint32_t rlim_fail, errors, writes;
+    uint32_t taken_by_demand;     /* fills completed by a demand read */
+    uint32_t max_wait_ms;         /* longest demand read */
+} rp_stats_t;
+
+typedef struct
+{
+    ra_req_t req;
+    uint32_t id, order;
+    uint8_t used;
+    uint8_t res[8] __attribute__((aligned(4))); /* RESULT_REPLY header */
+} rp_fill_t;
+
+#define RP_DIRECT_DEPTH 2           /* direct read pipeline */
+#define RP_DIRECT_CHUNK (64u * 1024u) /* direct read request size */
+
+typedef struct
+{
+    rp_ops_t ops;
+    ra_t ra;
+    rp_fill_t fill[RA_MAX_SLOTS]; /* by ra slot */
+    uint32_t nfill, order;
+    uint32_t pf_max;  /* prefetch requests in flight at most */
+    uint32_t rlim_ms; /* read limit, 0 = none */
+    rp_stats_t st;
+} rp_t;
+
+/*
+ * ring/ring_bytes: read-ahead memory (NULL or too small = ring off, every
+ * read direct). slot_bytes: ra slot = prefetch request size. pf_max:
+ * transport requests prefetch may hold (leave room for demand reads and
+ * one write). rlim_s: read limit in seconds (0 = none).
+ */
+void rp_init(rp_t *rp, const rp_ops_t *ops, void *ring, uint32_t ring_bytes, uint32_t slot_bytes,
+             uint32_t pf_max, uint32_t rlim_s);
+
+/* count 512-byte sectors of server handle at sector into buf. Returns
+ * count, a short count at end of file, or < 0. */
+int rp_read(rp_t *rp, int32_t handle, uint32_t sector, void *buf, uint32_t count);
+
+/* Write through ops.bwrite; invalidates the range at issue and at reply. */
+int rp_write(rp_t *rp, int32_t handle, uint32_t sector, const void *buf, uint32_t count);
+
+/* Forget everything cached for handle (open/close/reopen). */
+void rp_invalidate_file(rp_t *rp, int32_t handle);
+
+/* One iteration of the prefetch thread: collect the oldest fill (waiting
+ * at most wait_ms) and top up the windows; idles when nothing is in flight. */
+void rp_worker_step(rp_t *rp, uint32_t wait_ms);
+
+/* Prefetch fills in flight (tests). */
+uint32_t rp_inflight(rp_t *rp);
+
+#endif
