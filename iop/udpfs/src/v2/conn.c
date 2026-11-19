@@ -1111,6 +1111,8 @@ void conn_get_stats(conn_t *c, conn_stats_t *st)
     st->srtt_us = c->rto.srtt_us;
     st->rto_us = rto_get_us(&c->rto);
     st->payload = c->payload;
+    st->peer_ip = c->peer_ip;
+    st->have_peer = c->have_peer;
     st->epoch = c->epoch;
     st->state = c->state;
     leave(c);

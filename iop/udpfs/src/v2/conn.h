@@ -94,8 +94,9 @@ typedef struct
     uint32_t hellos_tx, stalls, resumes, sessions_lost, reissued, reprobes;
     uint32_t sack_retx;      /* fast retransmits marked by SACK holes (subset of retx) */
     uint32_t srtt_us, rto_us;
+    uint32_t peer_ip;       /* snapshot under the same lock as the counters */
     uint16_t payload;
-    uint8_t epoch, state;
+    uint8_t epoch, state, have_peer;
 } conn_stats_t;
 
 typedef struct
