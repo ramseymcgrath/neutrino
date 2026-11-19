@@ -37,7 +37,7 @@
 #define NET_EF_WORK      1
 #define STATS_PERIOD_US  5000000u
 #define ETH_UDP_PAYLOAD  0x2A /* eth 14 + ip 20 + udp 8 */
-#define NSTAT_PORT       18194 /* udptty broadcast port, where the server listens */
+#define NSTAT_PORT       18194 /* the server's NSTAT listener (also udptty's port) */
 
 typedef struct
 {
@@ -57,7 +57,8 @@ struct udprdma_socket
      * peer (ACK/DATA/resume unicast) and discovery broadcast never runs
      * udp_packet_init / arp_resolve again (up to 500 ms) on the hot path. */
     udp_packet_t hdr_disc, hdr_peer, hdr_nstat;
-    uint32_t up_us;          /* when the session first came up (stats: up) */
+    stats_up_t up;           /* stats: up, set once at the first connect */
+    uint32_t nstat_ip;       /* peer ip hdr_nstat was built for (0 = none) */
     uint32_t prev_stalls, prev_resumes; /* event-line edges, network thread only */
     uint32_t peer_ip;
     uint16_t peer_port;
@@ -266,7 +267,6 @@ udprdma_socket_t *udprdma_create(uint16_t port)
     if (s->net_ef <= 0 || s->req_ef <= 0 || s->mut_sema <= 0)
         return NULL;
     udp_packet_init(&s->hdr_disc, 0xFFFFFFFF, W2_DISCOVERY_PORT);
-    udp_packet_init(&s->hdr_nstat, 0xFFFFFFFF, NSTAT_PORT);
     s->udp = udp_bind(s->port, _ist, s);
     if (s->udp == NULL)
         return NULL;
@@ -344,7 +344,7 @@ int udprdma_connect(udprdma_socket_t *s, uint16_t hint, uint32_t timeout_ms)
         }
         DelayThread(20 * 1000);
     }
-    s->up_us = op_now(s);
+    stats_up_start(&s->up, op_now(s)); /* first connect only */
     M_DEBUG("udprdma: session %08x up, payload %u\n", id, s->c.payload);
     return UDPRDMA_OK;
 }
@@ -563,9 +563,10 @@ void udprdma_set_stats_hook(udprdma_stats_hook_t fn, void *ctx)
  * server takes one datagram per 100 ms, so events ride with the NSTAT line
  * instead of costing it). Event lines are edge-triggered per tick, so they
  * are rate-limited to one per kind per 5 s. The packet is built here from
- * the pre-initialised broadcast header: udptty's ttyWrite also sends one
+ * the peer header: udptty's ttyWrite also sends one
  * datagram per write, but whether printf makes one write per line is in
- * sysclib, so the line bypasses printf. Nothing here prints or runs from
+ * sysclib, so the line bypasses printf. It goes unicast to the session's
+ * server IP, port 18194. Nothing here prints or runs from
  * _ist.
  */
 void udprdma_stats_tick(udprdma_socket_t *s)
@@ -576,12 +577,12 @@ void udprdma_stats_tick(udprdma_socket_t *s)
     uint32_t off = 0, room = sizeof(s->tx.body);
     int n;
 
-    if (s == NULL || s->up_us == 0)
-        return; /* never connected: nothing to report, no session at the server */
+    if (s == NULL || !s->up.set || !s->c.have_peer || s->c.peer_ip == 0)
+        return; /* no session at the server yet: nothing to report, nobody to send to */
     b = s->tx.body;
     conn_get_stats(&s->c, &cs);
     memset(&ns, 0, sizeof(ns));
-    ns.up_s = (op_now(s) - s->up_us) / 1000000u;
+    ns.up_s = stats_up_tick(&s->up, op_now(s));
     ns.retx = cs.retx;
     ns.sack = cs.sack_retx;
     ns.to = cs.timeouts;
@@ -605,6 +606,13 @@ void udprdma_stats_tick(udprdma_socket_t *s)
         return; /* never send a partial line */
     off += (uint32_t)n;
 
+    if (s->nstat_ip != s->c.peer_ip) {
+        /* Unicast to the session's server IP (the one the server admits by).
+         * The MAC is the peer's, already in the ARP cache from its data
+         * traffic, so this does not stall like a first resolve. */
+        udp_packet_init(&s->hdr_nstat, s->c.peer_ip, NSTAT_PORT);
+        s->nstat_ip = s->c.peer_ip;
+    }
     memcpy(&s->tx.pkt, &s->hdr_nstat, sizeof(udp_packet_t));
     s->tx.pkt.align = 0x2020; /* the two padding spaces udptty also sends */
     udp_packet_send_ll(s->udp, &s->tx.pkt, (uint16_t)(2 + off), NULL, 0);

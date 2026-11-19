@@ -82,6 +82,33 @@ int main(void)
     n = stats_format_event(buf, sizeof buf, "stall", 3, 1);
     CHECK(n == 26);
 
+    /* uptime across the 32-bit microsecond wrap (71.6 min) */
+    {
+        stats_up_t u;
+        uint32_t now = 0xFFFFFFFFu - 2500000u, secs = 0, k;
+        memset(&u, 0, sizeof u);
+        CHECK_EQ(stats_up_tick(&u, now), 0); /* not started */
+        stats_up_start(&u, now);               /* now is near the wrap; 0 is not special */
+        stats_up_start(&u, now + 123456u);     /* second start ignored */
+        for (k = 1; k <= 50; k++) {            /* 50 ticks x 5 s = 250 s across the wrap */
+            now += 5000000u;
+            secs = stats_up_tick(&u, now);
+        }
+        CHECK_EQ(secs, 250);
+        /* sub-second remainders accumulate */
+        for (k = 0; k < 10; k++) {
+            now += 600000u;
+            secs = stats_up_tick(&u, now);
+        }
+        CHECK_EQ(secs, 256);
+        /* long run: 3 hours of 5 s ticks, wrapping 2+ times */
+        for (k = 0; k < 2160; k++) {
+            now += 5000000u;
+            secs = stats_up_tick(&u, now);
+        }
+        CHECK_EQ(secs, 256 + 10800);
+    }
+
     printf("test_stats: %d checks, %d failed\n", check_total, check_failed);
     return check_failed ? 1 : 0;
 }

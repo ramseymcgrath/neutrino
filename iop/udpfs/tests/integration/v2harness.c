@@ -295,7 +295,7 @@ static int cmd_write(const char *path, uint32_t total)
     return 0;
 }
 
-/* Task 12: what the IOP tick sends, over loopback. Datagram 1: an event line
+/* Task 12: what the IOP tick sends, unicast to the server over loopback. Datagram 1: an event line
  * plus the NSTAT line (one datagram, two terminated lines, two spaces of
  * udptty padding in front). Datagram 2, 300 ms later: a second NSTAT with
  * different values. Datagram 3 right after it (< 100 ms): dropped by the

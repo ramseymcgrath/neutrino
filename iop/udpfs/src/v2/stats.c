@@ -95,3 +95,29 @@ int stats_format_event(char *buf, uint32_t len, const char *name, uint32_t a, ui
     put_kv(&w, "lost", b);
     return finish(&w, buf, len);
 }
+
+void stats_up_start(stats_up_t *u, uint32_t now_us)
+{
+    if (u->set)
+        return;
+    u->set = 1;
+    u->last_us = now_us;
+    u->rem_us = 0;
+    u->secs = 0;
+}
+
+uint32_t stats_up_tick(stats_up_t *u, uint32_t now_us)
+{
+    uint32_t d;
+    if (!u->set)
+        return 0;
+    d = now_us - u->last_us; /* modulo 2^32: wrap-safe */
+    u->last_us = now_us;
+    u->secs += d / 1000000u;
+    u->rem_us += d % 1000000u;
+    if (u->rem_us >= 1000000u) {
+        u->rem_us -= 1000000u;
+        u->secs++;
+    }
+    return u->secs;
+}

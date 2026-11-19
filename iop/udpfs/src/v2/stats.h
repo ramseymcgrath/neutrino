@@ -1,7 +1,7 @@
 /*
  * NSTAT client statistics (Task 12, R15): the counters struct and the pure
- * formatter of the `NSTAT k=v ...\n` line the PS2 broadcasts to UDP port
- * 18194 for the v2 server (udpfsd/internal/metrics/nstat.go), which
+ * formatter of the `NSTAT k=v ...\n` line the PS2 sends unicast to the
+ * session server, UDP port 18194, for the v2 server (udpfsd/internal/metrics/nstat.go), which
  * forwards each key as the gauge ps2.client.<key>. Pure C, no libc
  * formatting: the same code runs on the IOP and in the host tests.
  */
@@ -39,6 +39,21 @@ typedef struct
  * and nothing partial is ever left behind.
  */
 int stats_format(char *buf, uint32_t len, const nstat_t *s);
+
+/*
+ * Uptime in whole seconds from a free-running 32-bit microsecond clock that
+ * wraps every 71.6 minutes: each tick adds the wrap-safe delta since the
+ * previous tick (valid while ticks are less than one wrap apart), keeping
+ * the sub-second remainder, so the seconds count never wraps.
+ */
+typedef struct
+{
+    uint32_t last_us, rem_us, secs;
+    uint8_t set; /* explicit flag: no clock value is special */
+} stats_up_t;
+
+void stats_up_start(stats_up_t *u, uint32_t now_us); /* first call only; later calls are no-ops */
+uint32_t stats_up_tick(stats_up_t *u, uint32_t now_us); /* seconds up (0 before start) */
 
 /*
  * One-line event log "udprdma: <name> n=<a> lost=<b>\n" with the same

@@ -216,7 +216,8 @@ stop_proxy
 fi # fhi
 
 if [ -z "${ONLY:-}" ] || [ "${ONLY:-}" = nstat ]; then
-# Task 12: NSTAT lines (formatted by src/v2/stats.c) reach the real server
+# Task 12: NSTAT lines (sent UNICAST to the listener address, as the IOP now
+# sends them to the session server IP, never broadcast) (formatted by src/v2/stats.c) reach the real server
 # listener from an IP with a live v2 session and come out as ps2.client.*
 # gauges on its DogStatsD sink; the rate limit and an unterminated tail are
 # counted in udpfsd.nstat_dropped.

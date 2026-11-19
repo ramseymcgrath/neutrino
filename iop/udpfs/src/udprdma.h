@@ -105,7 +105,7 @@ int udprdma_call(udprdma_socket_t *s, const void *app_hdr, uint32_t app_hdr_size
                  void *reply_hdr, uint32_t reply_hdr_size, uint32_t flags, uint32_t *reply_hdr_len);
 
 /* 5 s statistics tick, called on the network thread: builds the NSTAT line
- * (plus stall/reconnect event lines) and broadcasts it to UDP 18194 in ONE
+ * (plus stall/reconnect event lines) and sends it unicast to the session's server, UDP 18194, in ONE
  * datagram built here (never through printf/udptty, never from _ist). */
 void udprdma_stats_tick(udprdma_socket_t *s);
 
