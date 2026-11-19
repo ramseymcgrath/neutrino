@@ -154,6 +154,7 @@ typedef struct
     uint32_t probes;  /* probes sent (sent_* ring index) */
     uint8_t hello_peer_done; /* this round's HELLO already went to the peer */
     uint8_t best_valid, best_epoch, best_resumed, settling;
+    uint8_t confirming; /* settled on an older probe: HELLO past all probes */
     uint16_t best_p;
     uint32_t best_ip;
     uint16_t best_port;

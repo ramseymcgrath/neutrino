@@ -166,6 +166,7 @@ static void adopt(conn_t *c, uint8_t epoch, uint16_t p, uint32_t ip, uint16_t po
     c->peer_port = port;
     c->have_peer = 1;
     c->settling = 0;
+    c->confirming = 0;
     c->best_valid = 0;
     c->state = CONN_S_UP;
     reset_transport(c, now);
@@ -242,6 +243,7 @@ void conn_start(conn_t *c, uint16_t hint)
     c->probes = 0;
     c->best_valid = 0;
     c->settling = 0;
+    c->confirming = 0;
     c->hello_epoch = c->epoch;
     c->hello_next_us = now;
     c->hello_peer_done = 0;
@@ -518,7 +520,11 @@ static void rx_hello(conn_t *c, const uint8_t *h, uint32_t len, uint32_t ip, uin
     /* R14c: the answer echoes P and is padded to 14 + P (proves the downlink). */
     ok_len = len >= (uint32_t)W2_DATA_HDR_LEN + p;
     enter(c);
-    if (c->state == CONN_S_PROBING) {
+    if (c->state == CONN_S_PROBING && c->confirming) {
+        /* Answer to the confirm HELLO: the session is fresh, not resumed. */
+        if (hh.epoch == c->hello_epoch && p == c->best_p && ok_len)
+            adopt(c, hh.epoch, p, ip, port, 0, now);
+    } else if (c->state == CONN_S_PROBING) {
         for (i = 0; i < 8 && i < (int)c->probes; i++)
             if (c->sent_epoch[i] == hh.epoch && c->sent_p[i] == p)
                 found = 1;
@@ -696,7 +702,9 @@ static int next_tx(conn_t *c, uint32_t now, txd_t *t)
             w2_hello_t h;
             uint16_t p;
             if (c->hello_peer_done == 0) {
-                if (c->state == CONN_S_PROBING) {
+                if (c->state == CONN_S_PROBING && c->confirming) {
+                    /* repeat the confirm HELLO (same epoch, best payload) */
+                } else if (c->state == CONN_S_PROBING) {
                     if (c->probes)
                         c->hello_epoch++; /* each probe is a fresh HELLO */
                     p = c->sizes[c->probe_i % c->nsizes];
@@ -716,7 +724,9 @@ static int next_tx(conn_t *c, uint32_t now, txd_t *t)
                     c->st.reprobes++;
                 }
             }
-            p = c->state == CONN_S_PROBING ? c->sent_p[(c->probes - 1) % 8] : c->resume_p;
+            p = c->state != CONN_S_PROBING ? c->resume_p
+                : c->confirming            ? c->best_p
+                                           : c->sent_p[(c->probes - 1) % 8];
             h.ack = 0;
             h.service_id = W2_SERVICE_ID;
             h.version = W2_VERSION;
@@ -825,7 +835,17 @@ static uint32_t run_timers(conn_t *c, uint32_t now)
     if (c->state == CONN_S_PROBING) {
         if (c->settling) {
             if (due(now, c->settle_us)) {
-                adopt(c, c->best_epoch, c->best_p, c->best_ip, c->best_port, 0, now);
+                /* Settled on an older probe. A later probe may have reached
+                 * the server (only its answer lost), leaving it ahead: a
+                 * request in best's epoch would be dropped and the stall
+                 * resume would hit a fresh session (resumed = 0, R22).
+                 * Confirm with one HELLO past every probe, best's payload,
+                 * and adopt its answer. */
+                c->settling = 0;
+                c->confirming = 1;
+                c->hello_epoch++;
+                c->hello_next_us = now;
+                c->hello_peer_done = 0;
                 return 0;
             }
             CONSIDER(c->settle_us);

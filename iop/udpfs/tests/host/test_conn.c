@@ -261,9 +261,27 @@ static void test_settle_adopt(void)
     poll_at(now + 200000);
     CHECK_EQ(conn_state(&C), CONN_S_PROBING);
     poll_at(now + 150000);
-    CHECK_EQ(conn_state(&C), CONN_S_UP);
-    CHECK_EQ(C.payload, 1408);
-    CHECK_EQ(C.epoch, e1);
+    /* settled on e1, but probe e2 may have reached the server: confirm with
+     * a HELLO past every probe (e2 + 1) at e1's payload, not adopt e1 */
+    CHECK_EQ(conn_state(&C), CONN_S_PROBING);
+    {
+        uint8_t ec;
+        uint16_t pc;
+        last_hello(&ec, &pc);
+        CHECK_EQ(ec, (uint8_t)(e2 + 1));
+        CHECK_EQ(pc, 1408);
+        /* repeated each interval until answered; a late e1 answer is ignored */
+        poll_at(now + 300000);
+        last_hello(&ec, &pc);
+        CHECK_EQ(ec, (uint8_t)(e2 + 1));
+        hello_ack(e1, 1408, 0);
+        CHECK_EQ(conn_state(&C), CONN_S_PROBING);
+        hello_ack(ec, pc, 1); /* resumed flag ignored: initial connect */
+        CHECK_EQ(conn_state(&C), CONN_S_UP);
+        CHECK_EQ(C.payload, 1408);
+        CHECK_EQ(C.epoch, (uint8_t)(e2 + 1));
+        CHECK_EQ(C.st.sessions_lost, 0);
+    }
     /* newest answered -> adopt at once */
     memset(&C, 0, sizeof(C));
     nsent = 0;

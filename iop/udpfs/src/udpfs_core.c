@@ -126,6 +126,11 @@ int udpfs_core_init(void)
         sem.initial = 1;
         sem.max = 1;
         g_buf_sema = CreateSema(&sem);
+        if (g_buf_sema < 0) {
+            /* Keep running unguarded (concurrent path ops could then
+             * overwrite a pending request's path), but make it visible. */
+            printf("UDPFS: CreateSema for the path buffers failed (%d); path ops unguarded\n", g_buf_sema);
+        }
     }
 #endif
     g_socket = udprdma_create(UDPFS_PORT);
@@ -171,7 +176,10 @@ static uint8_t g_path_buf[UDPFS_MAX_PATH + 4] __attribute__((aligned(4)));
 static uint8_t g_name_buf[UDPFS_MAX_PATH + 4] __attribute__((aligned(4)));
 /* Guards g_path_buf / g_name_buf from request to reply: request data is
  * not copied by the transport (and a re-issue must be byte-identical), so
- * a concurrent GETSTAT must not overwrite a pending OPEN's path. */
+ * a concurrent GETSTAT must not overwrite a pending OPEN's path.
+ * Note: it is held for the whole request, so across a network outage
+ * (stall/resume can last indefinitely) every other path op (OPEN, GETSTAT,
+ * DREAD, MKDIR/REMOVE/RMDIR) blocks behind it. READ/WRITE do not take it. */
 static void _buf_lock(void)
 {
     if (g_buf_sema >= 0)
