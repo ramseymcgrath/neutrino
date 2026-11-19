@@ -16,6 +16,7 @@
  */
 
 #include <stdint.h>
+#include "v2/stats.h"
 #include "udprdma_packet.h"
 
 /* Error codes */
@@ -103,7 +104,16 @@ int udprdma_call(udprdma_socket_t *s, const void *app_hdr, uint32_t app_hdr_size
                  const void *data, uint32_t data_size, void *rbuf, uint32_t rbuf_size,
                  void *reply_hdr, uint32_t reply_hdr_size, uint32_t flags, uint32_t *reply_hdr_len);
 
-/* 5 s statistics tick, called on the network thread (Task 12: NSTAT). */
+/* 5 s statistics tick, called on the network thread: builds the NSTAT line
+ * (plus stall/reconnect event lines) and broadcasts it to UDP 18194 in ONE
+ * datagram built here (never through printf/udptty, never from _ist). */
 void udprdma_stats_tick(udprdma_socket_t *s);
+
+/* Optional hook for the application layer's keys (rd, rdkb, hit, miss, pf,
+ * stallmax, ring, ringsz, mem): called on the network thread each tick with
+ * the transport keys already filled; it must not block. No hook = those
+ * keys stay 0. */
+typedef void (*udprdma_stats_hook_t)(void *ctx, nstat_t *out);
+void udprdma_set_stats_hook(udprdma_stats_hook_t fn, void *ctx);
 
 #endif /* UDPRDMA_H */

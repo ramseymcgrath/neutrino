@@ -21,6 +21,7 @@
 #include <thbase.h>
 #include <thevent.h>
 #include <thsemap.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -29,12 +30,14 @@
 #include "smap.h"
 #include "main.h"
 #include "v2/conn.h"
+#include "v2/stats.h"
 
 #define NET_THREAD_PRIO  6
 #define NET_THREAD_STACK 0x1000
 #define NET_EF_WORK      1
 #define STATS_PERIOD_US  5000000u
 #define ETH_UDP_PAYLOAD  0x2A /* eth 14 + ip 20 + udp 8 */
+#define NSTAT_PORT       18194 /* udptty broadcast port, where the server listens */
 
 typedef struct
 {
@@ -53,14 +56,22 @@ struct udprdma_socket
     /* Pre-initialised headers, one per destination: switching between the
      * peer (ACK/DATA/resume unicast) and discovery broadcast never runs
      * udp_packet_init / arp_resolve again (up to 500 ms) on the hot path. */
-    udp_packet_t hdr_disc, hdr_peer;
+    udp_packet_t hdr_disc, hdr_peer, hdr_nstat;
+    uint32_t up_us;          /* when the session first came up (stats: up) */
+    uint32_t prev_stalls, prev_resumes; /* event-line edges, network thread only */
     uint32_t peer_ip;
     uint16_t peer_port;
     uint8_t have_peer_hdr;
     tx_frame_t tx; /* network thread only */
 };
 
+/* The tx frame's body must follow the 2 align bytes of the header (op_send
+ * and the NSTAT send rely on it). */
+typedef char tx_frame_layout_check[(offsetof(tx_frame_t, body) == offsetof(tx_frame_t, pkt.align) + 2) ? 1 : -1];
+
 static struct udprdma_socket g_sock;
+static udprdma_stats_hook_t g_stats_hook;
+static void *g_stats_hook_ctx;
 static int g_intr_state;
 /* RX bounce for unaligned destinations / odd tails (smap RX thread only). */
 static uint8_t g_rx_bounce[CONN_MAX_PROBE + 4] __attribute__((aligned(4)));
@@ -255,6 +266,7 @@ udprdma_socket_t *udprdma_create(uint16_t port)
     if (s->net_ef <= 0 || s->req_ef <= 0 || s->mut_sema <= 0)
         return NULL;
     udp_packet_init(&s->hdr_disc, 0xFFFFFFFF, W2_DISCOVERY_PORT);
+    udp_packet_init(&s->hdr_nstat, 0xFFFFFFFF, NSTAT_PORT);
     s->udp = udp_bind(s->port, _ist, s);
     if (s->udp == NULL)
         return NULL;
@@ -332,6 +344,7 @@ int udprdma_connect(udprdma_socket_t *s, uint16_t hint, uint32_t timeout_ms)
         }
         DelayThread(20 * 1000);
     }
+    s->up_us = op_now(s);
     M_DEBUG("udprdma: session %08x up, payload %u\n", id, s->c.payload);
     return UDPRDMA_OK;
 }
@@ -538,8 +551,61 @@ int udprdma_call(udprdma_socket_t *s, const void *app_hdr, uint32_t app_hdr_size
     return r;
 }
 
+void udprdma_set_stats_hook(udprdma_stats_hook_t fn, void *ctx)
+{
+    g_stats_hook_ctx = ctx;
+    g_stats_hook = fn;
+}
+
+/*
+ * 5 s tick (network thread). One datagram: [event lines] + the NSTAT line,
+ * each terminated by '\n' (R15: a datagram may hold several lines; the
+ * server takes one datagram per 100 ms, so events ride with the NSTAT line
+ * instead of costing it). Event lines are edge-triggered per tick, so they
+ * are rate-limited to one per kind per 5 s. The packet is built here from
+ * the pre-initialised broadcast header: udptty's ttyWrite also sends one
+ * datagram per write, but whether printf makes one write per line is in
+ * sysclib, so the line bypasses printf. Nothing here prints or runs from
+ * _ist.
+ */
 void udprdma_stats_tick(udprdma_socket_t *s)
 {
-    /* Task 12 (NSTAT, R15): format conn_get_stats() and send it. */
-    (void)s;
+    conn_stats_t cs;
+    nstat_t ns;
+    uint8_t *b;
+    uint32_t off = 0, room = sizeof(s->tx.body);
+    int n;
+
+    if (s == NULL || s->up_us == 0)
+        return; /* never connected: nothing to report, no session at the server */
+    b = s->tx.body;
+    conn_get_stats(&s->c, &cs);
+    memset(&ns, 0, sizeof(ns));
+    ns.up_s = (op_now(s) - s->up_us) / 1000000u;
+    ns.retx = cs.retx;
+    ns.sack = cs.sack_retx;
+    ns.to = cs.timeouts;
+    ns.reconn = cs.resumes;
+    ns.srtt_ms = cs.srtt_us / 1000u;
+    if (g_stats_hook)
+        g_stats_hook(g_stats_hook_ctx, &ns);
+
+    if (cs.stalls != s->prev_stalls) {
+        n = stats_format_event((char *)b + off, room - off, "stall", cs.stalls, cs.sessions_lost);
+        off += (uint32_t)n;
+        s->prev_stalls = cs.stalls;
+    }
+    if (cs.resumes != s->prev_resumes) {
+        n = stats_format_event((char *)b + off, room - off, "reconn", cs.resumes, cs.sessions_lost);
+        off += (uint32_t)n;
+        s->prev_resumes = cs.resumes;
+    }
+    n = stats_format((char *)b + off, room - off, &ns);
+    if (n <= 0)
+        return; /* never send a partial line */
+    off += (uint32_t)n;
+
+    memcpy(&s->tx.pkt, &s->hdr_nstat, sizeof(udp_packet_t));
+    s->tx.pkt.align = 0x2020; /* the two padding spaces udptty also sends */
+    udp_packet_send_ll(s->udp, &s->tx.pkt, (uint16_t)(2 + off), NULL, 0);
 }

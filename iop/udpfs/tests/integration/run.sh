@@ -52,7 +52,7 @@ run() { echo "+ $*"; timeout 180 "$H" "$@"; }
 "$WORK/server.sh"
 (cd "$UDPFSD" && go build -o "$BIN/udpfs2-client" ./cmd/udpfs2-client) || exit 1
 
-if [ "${ONLY:-}" != extra ] && [ "${ONLY:-}" != fhi ]; then
+if [ "${ONLY:-}" != extra ] && [ "${ONLY:-}" != fhi ] && [ "${ONLY:-}" != nstat ]; then
 if [ "${ONLY:-}" != new ]; then
 echo "=== 1a. 32 MiB read, 64 KiB x depth 4, loopback"
 if run --disc 127.0.0.1:$SD read big.bin "$WORK/out1a" && check_sha loopback "$WORK/out1a"; then pass 1a; else fail 1a; fi
@@ -214,6 +214,38 @@ cat "$WORK/f11e2.log"
 if [ $RC = 0 ]; then pass 11e-wan; else fail 11e-wan; fi
 stop_proxy
 fi # fhi
+
+if [ -z "${ONLY:-}" ] || [ "${ONLY:-}" = nstat ]; then
+# Task 12: NSTAT lines (formatted by src/v2/stats.c) reach the real server
+# listener from an IP with a live v2 session and come out as ps2.client.*
+# gauges on its DogStatsD sink; the rate limit and an unterminated tail are
+# counted in udpfsd.nstat_dropped.
+echo "=== 12. NSTAT: harness -> server listener -> DogStatsD sink"
+NP=63990; SP=63991
+(cd "$HERE" && go build -o "$BIN/statsdsink" statsdsink.go) || exit 1
+rm -f "$WORK/statsd.out"
+"$BIN/statsdsink" 127.0.0.1:$SP "$WORK/statsd.out" & SINK=$!
+sleep 0.3
+DOGSTATSD_ADDR=127.0.0.1:$SP SERVER_ARGS="-nstat-port $NP" "$WORK/server.sh"
+run --disc 127.0.0.1:$SD nstat $NP > "$WORK/nstat.log" 2>&1; RC=$?
+cat "$WORK/nstat.log"
+sleep 0.5; kill $SINK 2>/dev/null; wait $SINK 2>/dev/null
+echo "--- sink lines (ps2.client.* and nstat_dropped)"
+grep -E "ps2\.client\.|nstat_dropped" "$WORK/statsd.out" | sort | uniq -c
+G() { grep -c -E "^ps2\.client\.$1:$2\|g\|#session:[0-9a-f]+\$" "$WORK/statsd.out"; }
+ok=1
+for kv in up:5 rd:10 rdkb:640 hit:7 miss:3 pf:12 retx:4 sack:2 to:1 reconn:0 srtt:38 stallmax:250 ring:512 ringsz:768 mem:812; do
+  # sent twice (datagrams 1 and 2); up and srtt differ between them
+  [ "$(G "${kv%%:*}" "${kv##*:}")" -ge 1 ] || { echo "missing gauge $kv"; ok=0; }
+done
+[ "$(G up 10)" = 1 ] && [ "$(G srtt 41)" = 1 ] || { echo "second line not forwarded"; ok=0; }
+# datagram 3 (rate-dropped) must not have produced a third copy
+[ "$(G rd 10)" = 2 ] || { echo "rate-dropped datagram leaked gauges"; ok=0; }
+grep -q 'udpfsd.nstat_dropped:1|c|#reason:rate' "$WORK/statsd.out" || { echo "no rate drop"; ok=0; }
+grep -q 'udpfsd.nstat_dropped:1|c|#reason:unterminated' "$WORK/statsd.out" || { echo "no unterminated drop"; ok=0; }
+if [ $RC = 0 ] && [ $ok = 1 ]; then pass 12; else fail 12; fi
+"$WORK/server.sh"
+fi # nstat
 
 if [ "${EXTRA:-0}" = 1 ] || [ "${ONLY:-}" = extra ]; then
   echo "=== info: Go reference client (udpfs2client), same WAN proxy, 64 KiB x depth 4"

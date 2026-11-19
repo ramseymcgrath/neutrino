@@ -1,0 +1,50 @@
+/*
+ * NSTAT client statistics (Task 12, R15): the counters struct and the pure
+ * formatter of the `NSTAT k=v ...\n` line the PS2 broadcasts to UDP port
+ * 18194 for the v2 server (udpfsd/internal/metrics/nstat.go), which
+ * forwards each key as the gauge ps2.client.<key>. Pure C, no libc
+ * formatting: the same code runs on the IOP and in the host tests.
+ */
+#ifndef UDPFS_V2_STATS_H
+#define UDPFS_V2_STATS_H
+
+#include <stdint.h>
+
+#define NSTAT_MAX_LINE 512u /* server limit per line (incl. the terminator) */
+
+typedef struct
+{
+    uint32_t up_s;        /* up: seconds since the session came up */
+    uint32_t rd;          /* rd: demand reads */
+    uint32_t rd_kb;       /* rdkb: KiB read by demand reads */
+    uint32_t hit;         /* hit: demand reads served from the ring */
+    uint32_t miss;        /* miss: demand reads sent to the server */
+    uint32_t pf;          /* pf: prefetch requests issued */
+    uint32_t retx;        /* retx: retransmitted packets */
+    uint32_t sack;        /* sack: retransmits triggered by SACK holes */
+    uint32_t to;          /* to: RTO timeouts */
+    uint32_t reconn;      /* reconn: completed resumes */
+    uint32_t srtt_ms;     /* srtt: smoothed RTT */
+    uint32_t stallmax_ms; /* stallmax: longest demand read since the last line */
+    uint32_t ring_kb;     /* ring: KiB of the read-ahead ring in use */
+    uint32_t ringsz_kb;   /* ringsz: read-ahead ring size */
+    uint32_t mem_kb;      /* mem: IOP free KiB at module start */
+} nstat_t;
+
+/*
+ * Formats "NSTAT up=.. rd=.. ... mem=..\n" into buf (len bytes). Returns the
+ * line length including the '\n' (not NUL terminated by count; a NUL
+ * follows when there is room), or 0 when the whole line does not fit in
+ * len or in NSTAT_MAX_LINE: then buf holds the empty string (when len > 0)
+ * and nothing partial is ever left behind.
+ */
+int stats_format(char *buf, uint32_t len, const nstat_t *s);
+
+/*
+ * One-line event log "udprdma: <name> n=<a> lost=<b>\n" with the same
+ * contract (0 = does not fit, buf empty). The server ignores it (no
+ * NSTAT marker); it is for the udptty monitor.
+ */
+int stats_format_event(char *buf, uint32_t len, const char *name, uint32_t a, uint32_t b);
+
+#endif

@@ -498,6 +498,7 @@ static void rx_ack(conn_t *c, const uint8_t *h, uint32_t len, uint32_t ip, uint1
         } else if (!p->retx && !p->need_tx && sacked >= CONN_DUPTHRESH) {
             p->need_tx = 1;
             p->retx = 1;
+            c->st.sack_retx++;
             c->pending_wake |= CONN_WAKE_NET;
         }
     }

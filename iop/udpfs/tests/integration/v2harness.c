@@ -8,6 +8,8 @@
  * opts: --disc IP:PORT  --hint P  --depth N  --chunk BYTES
  *       --hook-at BYTES --hook-cmd CMD   run CMD once that many bytes are read
  *       --expect-lost                    read must fail with session loss
+ *   v2harness [opts] nstat PORT       Task 12: send NSTAT datagrams (formatted by src/v2/stats.c, the
+ *                                     IOP code) to the server listener on 127.0.0.1:PORT
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -15,7 +17,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <sys/socket.h>
+#include <unistd.h>
 #include "hostconn.h"
+#include "stats.h"
 
 #define MSG_OPEN_REQ     0x10
 #define MSG_OPEN_REPLY   0x11
@@ -290,6 +295,53 @@ static int cmd_write(const char *path, uint32_t total)
     return 0;
 }
 
+/* Task 12: what the IOP tick sends, over loopback. Datagram 1: an event line
+ * plus the NSTAT line (one datagram, two terminated lines, two spaces of
+ * udptty padding in front). Datagram 2, 300 ms later: a second NSTAT with
+ * different values. Datagram 3 right after it (< 100 ms): dropped by the
+ * server's rate limit. Datagram 4, 300 ms later: a truncated line (no
+ * terminator), counted as unterminated. */
+static int cmd_nstat(uint16_t port)
+{
+    struct sockaddr_in to;
+    nstat_t ns;
+    char buf[640];
+    int fd = socket(AF_INET, SOCK_DGRAM, 0), off, n;
+    memset(&to, 0, sizeof(to));
+    to.sin_family = AF_INET;
+    to.sin_port = htons(port);
+    to.sin_addr.s_addr = htonl(0x7F000001);
+    memset(&ns, 0, sizeof(ns));
+    ns.up_s = 5; ns.rd = 10; ns.rd_kb = 640; ns.hit = 7; ns.miss = 3; ns.pf = 12; ns.retx = 4;
+    ns.sack = 2; ns.to = 1; ns.reconn = 0; ns.srtt_ms = 38; ns.stallmax_ms = 250;
+    ns.ring_kb = 512; ns.ringsz_kb = 768; ns.mem_kb = 812;
+    buf[0] = buf[1] = ' ';
+    off = 2;
+    n = stats_format_event(buf + off, sizeof(buf) - off, "stall", 1, 0);
+    off += n;
+    n = stats_format(buf + off, sizeof(buf) - off, &ns);
+    if (fd < 0 || n <= 0)
+        return 1;
+    off += n;
+    sendto(fd, buf, off, 0, (struct sockaddr *)&to, sizeof(to));
+    printf("nstat: sent 1: %d bytes\n%s", off, buf);
+    usleep(300000);
+    ns.up_s = 10; ns.srtt_ms = 41;
+    buf[0] = buf[1] = ' ';
+    n = stats_format(buf + 2, sizeof(buf) - 2, &ns);
+    sendto(fd, buf, 2 + n, 0, (struct sockaddr *)&to, sizeof(to));
+    printf("nstat: sent 2: %d bytes\n", 2 + n);
+    usleep(20000);
+    sendto(fd, buf, 2 + n, 0, (struct sockaddr *)&to, sizeof(to));
+    printf("nstat: sent 3 (inside the 100 ms gap)\n");
+    usleep(300000);
+    sendto(fd, buf, 2 + n - 9, 0, (struct sockaddr *)&to, sizeof(to)); /* cut mid line, no '\n' */
+    printf("nstat: sent 4 (truncated)\n");
+    usleep(300000);
+    close(fd);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     uint32_t ip = 0x7F000001;
@@ -332,6 +384,8 @@ int main(int argc, char **argv)
         conn_get_stats(&H.c, &s);
         printf("connected: session %08x payload %u epoch %u\n", H.c.session_id, s.payload, s.epoch);
     }
+    if (!strcmp(argv[i], "nstat") && i + 1 < argc)
+        return cmd_nstat((uint16_t)atoi(argv[i + 1]));
     if (!strcmp(argv[i], "read") && i + 2 < argc)
         return cmd_read(argv[i + 1], argv[i + 2]);
     if (!strcmp(argv[i], "write") && i + 1 < argc)

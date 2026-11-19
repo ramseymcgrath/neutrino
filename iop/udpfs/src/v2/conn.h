@@ -92,6 +92,7 @@ typedef struct
     uint32_t data_tx, retx, timeouts, acks_tx, acks_rx;
     uint32_t data_rx, dup_rx, unposted, stale_epoch, discarded;
     uint32_t hellos_tx, stalls, resumes, sessions_lost, reissued, reprobes;
+    uint32_t sack_retx;      /* fast retransmits marked by SACK holes (subset of retx) */
     uint32_t srtt_us, rto_us;
     uint16_t payload;
     uint8_t epoch, state;

@@ -378,6 +378,8 @@ out:
         rp->st.rlim_fail++;
     if (r < 0)
         rp->st.errors++;
+    if (r > 0)
+        rp->st.rd_kb += (uint32_t)r >> 1; /* r = 512-byte sectors */
     el = rp->ops.now_ms(rp->ops.ctx) - t0;
     if (el > rp->st.max_wait_ms)
         rp->st.max_wait_ms = el;

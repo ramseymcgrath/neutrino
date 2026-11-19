@@ -54,6 +54,7 @@ static int g_kick = -1; /* prefetch thread wake-up */
 static int g_fill_ef = -1; /* fill completed (FHI_FILL_BIT) */
 static rp_t g_rp;
 static uint32_t g_gen;
+static uint32_t g_mem_kb; /* IOP free KiB at module start (NSTAT mem) */
 static uint32_t g_ra_kib = FHI_RA_DEFAULT_KIB, g_rlim_s = 600, g_mtu = 0;
 
 /* ---- rapath ops over udprdma ---- */
@@ -311,6 +312,29 @@ static int arg_is(const char *a, const char *key, const char **val)
     return 1;
 }
 
+/* NSTAT keys of the read path (network thread, each 5 s tick). Counters are
+ * read without the rapath lock: aligned 32-bit loads, monotonic, so a
+ * momentarily stale value is harmless and the net thread never blocks on a
+ * demand reader. */
+static void stats_hook(void *ctx, nstat_t *out)
+{
+    uint32_t i, used = 0;
+    (void)ctx;
+    out->rd = g_rp.st.reads;
+    out->rd_kb = g_rp.st.rd_kb;
+    out->hit = g_rp.st.hits + g_rp.st.pending_hits;
+    out->miss = g_rp.st.direct;
+    out->pf = g_rp.st.pf_issued;
+    out->stallmax_ms = g_rp.st.max_wait_ms;
+    g_rp.st.max_wait_ms = 0; /* per-line maximum; a racing reader may lose one sample */
+    for (i = 0; i < g_rp.ra.nslots; i++)
+        if (g_rp.ra.slot[i].state != RA_SLOT_FREE)
+            used++;
+    out->ring_kb = used * (g_rp.ra.slot_bytes / 1024u);
+    out->ringsz_kb = g_rp.ra.nslots * (g_rp.ra.slot_bytes / 1024u);
+    out->mem_kb = g_mem_kb;
+}
+
 /*
  * Ring at module start, before the game loads its IOP modules: the
  * requested size, halved on failure down to two slots.
@@ -321,6 +345,7 @@ static void *ring_alloc(uint32_t *bytes)
     void *p = NULL;
 
     want -= want % FHI_RA_SLOT;
+    g_mem_kb = (uint32_t)QueryTotalFreeMemSize() / 1024u;
     printf("udpfs_fhi: IOP free %u B (largest %u B), ra=%u KiB requested\n",
         (unsigned)QueryTotalFreeMemSize(), (unsigned)QueryMaxFreeMemSize(), (unsigned)g_ra_kib);
     while (want >= FHI_RA_MIN) {
@@ -402,6 +427,8 @@ int fhi_init(int argc, char *argv[])
 
     if (g_ra_kib)
         ring = ring_alloc(&ring_bytes);
+    if (g_mem_kb == 0) /* ra=0: ring_alloc did not run */
+        g_mem_kb = (uint32_t)QueryTotalFreeMemSize() / 1024u;
     ops.ctx = udpfs_core_socket();
     rp_init(&g_rp, &ops, ring, ring_bytes, FHI_RA_SLOT, FHI_PF_MAX, g_rlim_s);
 
@@ -418,6 +445,7 @@ int fhi_init(int argc, char *argv[])
             printf("udpfs_fhi: prefetch thread failed (%d)\n", tid);
         }
     }
+    udprdma_set_stats_hook(stats_hook, NULL);
     printf("udpfs_fhi: ready, ra %u KiB pf_max %u rlim %u s mtu %u\n", (unsigned)(ring_bytes / 1024u),
         (unsigned)g_rp.pf_max, (unsigned)g_rlim_s, (unsigned)g_mtu);
     return MODULE_RESIDENT_END;

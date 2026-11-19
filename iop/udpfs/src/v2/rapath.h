@@ -93,6 +93,7 @@ typedef struct
     uint32_t worker_gone;         /* fills whose id the transport no longer knew */
     uint32_t direct_slot_waits;   /* direct posts that had to wait for a slot */
     uint32_t max_wait_ms;         /* longest demand read */
+    uint32_t rd_kb;               /* KiB returned by successful demand reads */
 } rp_stats_t;
 
 typedef struct
