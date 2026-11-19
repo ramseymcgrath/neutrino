@@ -134,6 +134,15 @@ echo "$OUT"
 if [ $RC = 0 ] && echo "$OUT" | grep -q 'reissued=0'; then pass 7b; else fail 7b; fi
 proxy_stats; stop_proxy
 
+echo "=== 7c. server restart + every HELLO_ACK dropped for 3.5 s (epoch advance, R21): ESESSION, never re-issue"
+"$WORK/server.sh"
+start_proxy $WAN
+OUT=$(run --disc 127.0.0.1:$PD --expect-lost --hook-at $((4 * MIB)) \
+  --hook-cmd "$(udpctl "drophelloackfor 3500"); $WORK/server.sh" read big.bin "$WORK/out7c"); RC=$?
+echo "$OUT"; grep "HELLO_ACK" "$WORK/proxy.log" | tail -3
+if [ $RC = 0 ] && echo "$OUT" | grep -q 'reissued=0' && echo "$OUT" | grep -q 'reprobes=[1-9]'; then pass 7c; else fail 7c; fi
+stop_proxy
+
 fi # ONLY
 
 if [ "${EXTRA:-0}" = 1 ] || [ "${ONLY:-}" = extra ]; then
