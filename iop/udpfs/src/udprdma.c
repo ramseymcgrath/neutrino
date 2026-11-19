@@ -1,12 +1,26 @@
 /*
- * UDPRDMA - Reliable RDMA over UDP for PS2
+ * UDPRDMA v2 IOP glue: threads, event flags, alarms, smap RX hook and
+ * ministack TX around the pure-C core (v2/conn.c). See udprdma.h.
  *
- * Implementation of reliable data transfer using Go-Back-N ARQ.
+ * Threads:
+ *   - smap RX thread (prio 8, smap driver): _ist -> conn_rx. Reads the v2
+ *     header with smap_fifo_read, places payload straight into posted
+ *     buffers (copy callback), never transmits, never blocks, no printf.
+ *   - network thread (prio 6, R2): conn_poll -> every transmission, all
+ *     timers (alarm -> iSetEventFlag), 5 s stats tick.
+ *   - callers (cdvdman prio 8, loader, later the prefetch thread prio 7):
+ *     post/send/wait/cancel.
+ * Core lock: CpuSuspendIntr/CpuResumeIntr. The core keeps critical
+ * sections short and never calls send/copy/wake/now inside them; the lock
+ * holder cannot be preempted (no interrupts -> no reschedule), so the RX
+ * thread never blocks on it.
  */
 
 #include <errno.h>
-#include <thevent.h>
+#include <intrman.h>
 #include <thbase.h>
+#include <thevent.h>
+#include <thsemap.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -14,646 +28,442 @@
 #include "ministack_udp.h"
 #include "smap.h"
 #include "main.h"
-#include "mprintf.h"
+#include "v2/conn.h"
 
+#define NET_THREAD_PRIO  6
+#define NET_THREAD_STACK 0x1000
+#define NET_EF_WORK      1
+#define STATS_PERIOD_US  5000000u
+#define ETH_UDP_PAYLOAD  0x2A /* eth 14 + ip 20 + udp 8 */
 
-/* Event flag bits */
-#define EF_RX_DISC   (1<<0)  /* Received DISCOVERY */
-#define EF_RX_INFO   (1<<1)  /* Received INFORM */
-#define EF_RX_ACK    (1<<2)  /* Received ACK */
-#define EF_RX_NACK   (1<<3)  /* Received NACK / out-of-order */
-#define EF_TIMEOUT   (1<<6)  /* Timeout occurred - bit 6 avoids WEF_CLEAR(0x10) overlap */
-#define EF_RX_FIN    (1<<5)  /* Receive complete (FIN or buffer full) */
-#define EF_RX_WINDOW (1<<7)  /* Window ACK needed (every N packets) */
+typedef struct
+{
+    udp_packet_t pkt; /* the v2 header starts at pkt.align (UDP payload 0) */
+    uint8_t body[1500];
+} __attribute__((aligned(4))) tx_frame_t;
 
-/* Flow control: PS2 ACKs every RX_ACK_WINDOW packets,
- * server sends at most SEND_WINDOW packets ahead */
-#define UDPRDMA_RX_ACK_WINDOW 6
-
-/* Socket states */
-typedef enum {
-    STATE_INIT,
-    STATE_DISCOVERING,
-    STATE_CONNECTED,
-    STATE_DISCONNECTED
-} udprdma_state_t;
-
-/* Socket structure */
-struct udprdma_socket {
-    /* UDP layer */
-    udp_socket_t *udp_socket;
-
-    /* Configuration */
+struct udprdma_socket
+{
+    conn_t c;
+    udp_socket_t *udp;
     uint16_t port;
-    uint16_t service_id;
-
-    /* Connection state */
-    udprdma_state_t state;
-    uint32_t peer_ip;
-
-    /* TX state */
-    uint16_t tx_seq_nr;         /* Next sequence number to send */
-    uint16_t tx_seq_nr_acked;   /* Last acknowledged sequence number */
-    uint8_t tx_retries;         /* Current retry count */
-
-    /* RX state */
-    void *rx_buffer;            /* Buffer for receiving data */
-    uint32_t rx_buffer_size;    /* Size of receive buffer */
-    uint32_t rx_received;       /* Bytes received so far */
-    uint16_t rx_seq_nr_expected; /* Next expected sequence number */
-    uint8_t rx_window_count;    /* Packets received since last window ACK */
-    uint8_t rx_nack_sent;       /* 1 = NACK already sent for rx_seq_nr_expected */
-
-    /* RX app header state */
-    void *rx_hdr_buffer;        /* App header receive buffer (NULL = not configured) */
-    uint32_t rx_hdr_size;       /* Expected header size in bytes */
-    uint32_t rx_hdr_received;   /* Header bytes received so far */
-
-    /* Pre-built packet headers */
-    udprdma_pkt_disc_t pkt_disc;
-    udprdma_pkt_data_t pkt_data;
-
-    /* Synchronization */
-    int event_flag;
+    int net_ef, req_ef, mut_sema, net_tid;
+    uint32_t last_stats_us;
+    uint32_t tx_ip;
+    uint16_t tx_port;
+    tx_frame_t tx; /* network thread only */
 };
 
-/* Maximum number of sockets */
-#ifndef UDPRDMA_MAX_SOCKETS
-#define UDPRDMA_MAX_SOCKETS 2
-#endif
-static struct udprdma_socket sockets[UDPRDMA_MAX_SOCKETS];
+static struct udprdma_socket g_sock;
+static int g_intr_state;
+/* RX bounce for unaligned destinations / odd tails (smap RX thread only). */
+static uint8_t g_rx_bounce[CONN_MAX_PROBE + 4] __attribute__((aligned(4)));
 
+/* ---- conn_ops_t ---- */
 
-/*
- * Timeout callback
- */
-static unsigned int _timeout_cb(void *arg)
+static uint32_t op_now(void *ctx)
 {
-    struct udprdma_socket *s = (struct udprdma_socket *)arg;
-    iSetEventFlag(s->event_flag, EF_TIMEOUT);
-    return 0;  /* Don't repeat */
+    iop_sys_clock_t clk;
+    u32 sec, usec;
+    (void)ctx;
+    GetSystemTime(&clk);
+    SysClock2USec(&clk, &sec, &usec);
+    return sec * 1000000u + usec;
 }
 
-/*
- * Interrupt service thread callback
- *
- * Reads packet header from SMAP FIFO via smap_fifo_read and sets event flags.
- * For DATA packets, transfers payload to receive buffer via smap_fifo_read (DMA for large).
- */
+static void op_lock(void *ctx)
+{
+    (void)ctx;
+    CpuSuspendIntr(&g_intr_state);
+}
+
+static void op_unlock(void *ctx)
+{
+    (void)ctx;
+    CpuResumeIntr(g_intr_state);
+}
+
+/* Thread context only (RX thread, network thread, callers). */
+static void op_wake(void *ctx, uint32_t bits)
+{
+    struct udprdma_socket *s = ctx;
+    if (bits & CONN_WAKE_NET)
+        SetEventFlag(s->net_ef, NET_EF_WORK);
+    bits &= ~CONN_WAKE_NET;
+    if (bits)
+        SetEventFlag(s->req_ef, bits);
+}
+
+/* Payload placement from the smap RX FIFO (valid only inside _ist). */
+static void op_copy(void *ctx, void *rx, uint32_t off, void *dst, uint32_t len)
+{
+    uint16_t fo = (uint16_t)(ETH_UDP_PAYLOAD + off); /* 4-aligned for all v2 offsets */
+    uint32_t aligned = len & ~3u;
+    (void)ctx;
+    (void)rx;
+    if (((uint32_t)dst & 3) == 0) {
+        /* DMA (>= 64 B) or PIO straight into the posted buffer. */
+        if (aligned)
+            smap_fifo_read(fo, dst, aligned);
+        if (len & 3) {
+            /* smap_fifo_read drops an odd last byte: read the padded word. */
+            smap_fifo_read((uint16_t)(fo + aligned), g_rx_bounce, 4);
+            memcpy((uint8_t *)dst + aligned, g_rx_bounce, len & 3);
+        }
+    } else {
+        smap_fifo_read(fo, g_rx_bounce, (len + 3) & ~3u);
+        memcpy(dst, g_rx_bounce, len);
+    }
+}
+
+/* Network thread only. */
+static int op_send(void *ctx, uint32_t ip, uint16_t port, const uint8_t *hdr, uint32_t hdr_len,
+                   const void *data, uint32_t data_len)
+{
+    struct udprdma_socket *s = ctx;
+    uint8_t *p = (uint8_t *)&s->tx.pkt.align;
+    if (hdr_len + data_len > 2 + sizeof(s->tx.body))
+        return -1;
+    if (ip != s->tx_ip || port != s->tx_port) {
+        /* Resolves the MAC (ARP) for unicast: thread context, may block. */
+        udp_packet_init(&s->tx.pkt, ip, port);
+        s->tx_ip = ip;
+        s->tx_port = port;
+    }
+    memcpy(p, hdr, hdr_len);
+    if (data_len == 0)
+        return udp_packet_send_ll(s->udp, &s->tx.pkt, (uint16_t)hdr_len, NULL, 0);
+    if (data == NULL) {
+        memset(p + hdr_len, 0, data_len); /* HELLO padding */
+        return udp_packet_send_ll(s->udp, &s->tx.pkt, (uint16_t)(hdr_len + data_len), NULL, 0);
+    }
+    /* Header and data go to the TX FIFO separately, word by word: the data
+     * part needs a 4-aligned pointer and a header ending on a word. */
+    if (((uint32_t)data & 3) == 0 && ((ETH_UDP_PAYLOAD + hdr_len) & 3) == 0)
+        return udp_packet_send_ll(s->udp, &s->tx.pkt, (uint16_t)hdr_len, data, (uint16_t)data_len);
+    memcpy(p + hdr_len, data, data_len);
+    return udp_packet_send_ll(s->udp, &s->tx.pkt, (uint16_t)(hdr_len + data_len), NULL, 0);
+}
+
+/* ---- smap RX hook: no TX, no blocking, no printf ---- */
+
 static int _ist(udp_socket_t *udp_socket, void *arg, const uint8_t *hdr, uint16_t hdr_len)
 {
-    struct udprdma_socket *s = (struct udprdma_socket *)arg;
-    const udprdma_pkt_disc_t *disc_pkt = (const udprdma_pkt_disc_t *)hdr;
-    udprdma_hdr_t base_hdr = disc_pkt->hdr;  /* offset 42-43: within 44-byte pre-read */
-
-    //M_DEBUG("_ist: type=%d seq=%d\n", base_hdr.packet_type, base_hdr.seq_nr);
-
-    switch (base_hdr.packet_type) {
-        case UDPRDMA_PT_DISCOVERY: {
-            udprdma_hdr_disc_t disc;
-            smap_fifo_read(0x2C, &disc, sizeof(udprdma_hdr_disc_t));
-            uint16_t service_id = disc.service_id;
-            M_DEBUG("_ist: DISCOVERY svc=0x%04X\n", service_id);
-
-            if (service_id == s->service_id) {
-                s->peer_ip = IP_ADDR(disc_pkt->ip.addr_src.addr[0],
-                                     disc_pkt->ip.addr_src.addr[1],
-                                     disc_pkt->ip.addr_src.addr[2],
-                                     disc_pkt->ip.addr_src.addr[3]);
-                SetEventFlag(s->event_flag, EF_RX_DISC);
-            }
-            break;
-        }
-
-        case UDPRDMA_PT_INFORM: {
-            udprdma_hdr_disc_t disc;
-            smap_fifo_read(0x2C, &disc, sizeof(udprdma_hdr_disc_t));
-            uint16_t service_id = disc.service_id;
-            M_DEBUG("_ist: INFORM svc=0x%04X\n", service_id);
-
-            if (s->state == STATE_CONNECTED) {
-              M_DEBUG("_ist: already connected, ignoring INFORM\n");
-              break;
-            }
-
-            if (service_id == s->service_id) {
-                s->peer_ip = IP_ADDR(disc_pkt->ip.addr_src.addr[0],
-                                     disc_pkt->ip.addr_src.addr[1],
-                                     disc_pkt->ip.addr_src.addr[2],
-                                     disc_pkt->ip.addr_src.addr[3]);
-                s->port = ntohs(disc_pkt->udp.port_src);
-                SetEventFlag(s->event_flag, EF_RX_INFO);
-            }
-            break;
-        }
-
-        case UDPRDMA_PT_DATA: {
-            udprdma_hdr_data_t data_hdr;
-            smap_fifo_read(0x2C, &data_hdr.raw, sizeof(udprdma_hdr_data_t));
-            //M_DEBUG("_ist: DATA seq=%d flags=0x%02X bytes=%d\n",
-            //    data_hdr.seq_nr_ack, data_hdr.flags, data_hdr.data_byte_count);
-
-            /* Update TX ACK state only from ACK packets */
-            if (data_hdr.flags & UDPRDMA_DF_ACK) {
-                s->tx_seq_nr_acked = data_hdr.seq_nr_ack;
-                SetEventFlag(s->event_flag, EF_RX_ACK);
-            }
-
-            /* Handle payload if present */
-            {
-                uint32_t hdr_size = data_hdr.hdr_word_count * 4;
-                uint32_t payload_size = hdr_size + data_hdr.data_byte_count;
-
-                if (payload_size > 0 && s->rx_buffer != NULL) {
-                    if (base_hdr.seq_nr == s->rx_seq_nr_expected) {
-                        /* Extract app header via smap_fifo_read PIO (first packet only) */
-                        if (hdr_size > 0) {
-                            if (s->rx_hdr_buffer != NULL && s->rx_hdr_received == 0) {
-                                smap_fifo_read(0x30, s->rx_hdr_buffer, hdr_size);
-                            } else {
-                                /* Skip header bytes — seek past them by doing a dummy read */
-                                uint8_t dummy[UDPRDMA_MAX_APP_HDR];
-                                smap_fifo_read(0x30, dummy, hdr_size);
-                            }
-                            s->rx_hdr_received = hdr_size;
-                        }
-
-                        /* DMA/PIO data bytes to rx buffer via smap_fifo_read */
-                        if (data_hdr.data_byte_count > 0) {
-                            uint32_t remaining = s->rx_buffer_size - s->rx_received;
-                            uint32_t xfer_size = data_hdr.data_byte_count < remaining ?
-                                data_hdr.data_byte_count : remaining;
-
-                            smap_fifo_read(0x30 + hdr_size,
-                                (uint8_t *)s->rx_buffer + s->rx_received, xfer_size);
-
-                            s->rx_received += xfer_size;
-                        }
-
-                        s->rx_seq_nr_expected = (base_hdr.seq_nr + 1) & 0xFFF;
-                        s->rx_nack_sent = 0;  /* New expected seq, reset NACK guard */
-
-                        /* Complete when FIN received or buffer full */
-                        if ((data_hdr.flags & UDPRDMA_DF_FIN) ||
-                            s->rx_received >= s->rx_buffer_size) {
-                            SetEventFlag(s->event_flag, EF_RX_FIN);
-                        } else if (++s->rx_window_count >= UDPRDMA_RX_ACK_WINDOW) {
-                            /* Flow control: signal recv to send cumulative ACK */
-                            s->rx_window_count = 0;
-                            SetEventFlag(s->event_flag, EF_RX_WINDOW);
-                        }
-                    } else {
-                        /* Out of order - send one NACK per missing seq_nr.
-                         * The server discards all in-flight packets after the
-                         * gap, so they all trigger this path, but the server
-                         * only needs one NACK to know what to retransmit. */
-                        if (!s->rx_nack_sent) {
-                            s->rx_nack_sent = 1;
-                            SetEventFlag(s->event_flag, EF_RX_NACK);
-                        }
-                    }
-                }
-            }
-            break;
-        }
-
-        default:
-            M_DEBUG("udprdma: unknown packet type %d\n", base_hdr.packet_type);
-            break;
+    struct udprdma_socket *s = arg;
+    const udp_packet_t *pkt = (const udp_packet_t *)hdr;
+    uint8_t h[W2_HELLO_LEN];
+    uint32_t tmp[6]; /* PIO stores words: aligned scratch */
+    uint32_t ulen, avail, src_ip;
+    (void)udp_socket;
+    if (hdr_len < sizeof(udp_packet_t))
+        return -1;
+    ulen = ntohs(pkt->udp.len);
+    if (ulen < 8 + W2_BASE_LEN)
+        return -1;
+    ulen -= 8;
+    /* Base header (2 B) is in the pre-read; fetch the rest of the largest
+     * fixed header (HELLO_ACK, 22 B) without reading past short frames. */
+    memcpy(h, &pkt->align, 2);
+    avail = ulen < W2_HELLO_LEN ? ulen : W2_HELLO_LEN;
+    if (avail > 2) {
+        smap_fifo_read(ETH_UDP_PAYLOAD + 2, tmp, (avail - 2 + 3) & ~3u);
+        memcpy(h + 2, tmp, avail - 2);
     }
-
+    src_ip = IP_ADDR(pkt->ip.addr_src.addr[0], pkt->ip.addr_src.addr[1], pkt->ip.addr_src.addr[2],
+                     pkt->ip.addr_src.addr[3]);
+    conn_rx(&s->c, NULL, h, avail, ulen, src_ip, ntohs(pkt->udp.port_src));
     return 0;
 }
 
-/*
- * Send DISCOVERY packet
- */
-static void _send_discovery(struct udprdma_socket *s)
-{
-    s->pkt_disc.hdr.packet_type = UDPRDMA_PT_DISCOVERY;
-    s->pkt_disc.hdr.seq_nr = 0;
-    s->pkt_disc.disc.reserved = 0;
-    s->pkt_disc.disc.service_id = s->service_id;
+/* ---- network thread ---- */
 
-    udp_packet_send(s->udp_socket, (udp_packet_t *)&s->pkt_disc,
-        sizeof(udprdma_hdr_t) + sizeof(udprdma_hdr_disc_t));
+static unsigned int alarm_cb(void *arg)
+{
+    iSetEventFlag(((struct udprdma_socket *)arg)->net_ef, NET_EF_WORK);
+    return 0;
 }
 
-/*
- * Send INFORM packet
- */
-static void _send_inform(struct udprdma_socket *s)
+static void net_thread(void *arg)
 {
-    s->pkt_disc.hdr.packet_type = UDPRDMA_PT_INFORM;
-    s->pkt_disc.hdr.seq_nr = 1;
-    s->pkt_disc.disc.reserved = 0;
-    s->pkt_disc.disc.service_id = s->service_id;
-
-    udp_packet_send(s->udp_socket, (udp_packet_t *)&s->pkt_disc,
-        sizeof(udprdma_hdr_t) + sizeof(udprdma_hdr_disc_t));
-}
-
-/*
- * Send ACK packet (DATA with no payload)
- */
-static void _send_ack(struct udprdma_socket *s, int is_ack)
-{
-    s->pkt_data.hdr.packet_type = UDPRDMA_PT_DATA;
-    s->pkt_data.hdr.seq_nr = s->tx_seq_nr;
-    s->pkt_data.data.seq_nr_ack = is_ack ?
-        ((s->rx_seq_nr_expected - 1) & 0xFFF) :  /* ACK: last received */
-        s->rx_seq_nr_expected;                    /* NACK: expected */
-    s->pkt_data.data.flags = is_ack ? UDPRDMA_DF_ACK : 0;
-    s->pkt_data.data.hdr_word_count = 0;
-    s->pkt_data.data.data_byte_count = 0;
-
-    udp_packet_send(s->udp_socket, (udp_packet_t *)&s->pkt_data,
-        sizeof(udprdma_hdr_t) + sizeof(udprdma_hdr_data_t));
-
-    /* ACK-only packets don't consume sequence numbers */
-}
-
-/*
- * Send DATA packet with payload
- * Single-packet sends always set FIN (complete transfer in one packet)
- */
-static void _send_data(struct udprdma_socket *s, const void *data, uint32_t size)
-{
-    /* Clamp to max payload */
-    if (size > UDPRDMA_MAX_PAYLOAD)
-        size = UDPRDMA_MAX_PAYLOAD;
-
-    /* Round up to 4-byte boundary for DMA alignment */
-    uint32_t padded_size = (size + 3) & ~3;
-
-    s->pkt_data.hdr.packet_type = UDPRDMA_PT_DATA;
-    s->pkt_data.hdr.seq_nr = s->tx_seq_nr;
-    s->pkt_data.data.seq_nr_ack = (s->rx_seq_nr_expected - 1) & 0xFFF;
-    s->pkt_data.data.flags = UDPRDMA_DF_ACK | UDPRDMA_DF_FIN;  /* Single packet = FIN */
-    s->pkt_data.data.hdr_word_count = 0;
-    s->pkt_data.data.data_byte_count = padded_size;
-
-    udp_packet_send_ll(s->udp_socket, (udp_packet_t *)&s->pkt_data,
-        sizeof(udprdma_hdr_t) + sizeof(udprdma_hdr_data_t),
-        data, padded_size);
-
-    s->tx_seq_nr = (s->tx_seq_nr + 1) & 0xFFF;
-}
-
-/*
- * Send DATA packet with scatter-gather: app header packed into packet + separate data
- * App header is copied into pkt_data.extra, data is sent directly via DMA (zero-copy).
- */
-static void _send_data_ll(struct udprdma_socket *s,
-                          const void *app_hdr, uint32_t app_hdr_size,
-                          const void *data, uint32_t data_size)
-{
-    /* Round data up to 4-byte boundary for DMA alignment */
-    uint32_t padded_data_size = (data_size + 3) & ~3;
-
-    s->pkt_data.hdr.packet_type = UDPRDMA_PT_DATA;
-    s->pkt_data.hdr.seq_nr = s->tx_seq_nr;
-    s->pkt_data.data.seq_nr_ack = (s->rx_seq_nr_expected - 1) & 0xFFF;
-    s->pkt_data.data.flags = UDPRDMA_DF_ACK | UDPRDMA_DF_FIN;
-    s->pkt_data.data.hdr_word_count = app_hdr_size / 4;
-    s->pkt_data.data.data_byte_count = padded_data_size;
-
-    /* Pack app header into pkt_data.extra (contiguous with RDMA headers) */
-    memcpy(s->pkt_data.extra, app_hdr, app_hdr_size);
-
-    udp_packet_send_ll(s->udp_socket, (udp_packet_t *)&s->pkt_data,
-        sizeof(udprdma_hdr_t) + sizeof(udprdma_hdr_data_t) + app_hdr_size,
-        data, padded_data_size);
-
-    s->tx_seq_nr = (s->tx_seq_nr + 1) & 0xFFF;
-}
-
-
-/*
- * Public API
- */
-
-udprdma_socket_t *udprdma_create(uint16_t port, uint16_t service_id)
-{
-    struct udprdma_socket *s = NULL;
-    iop_event_t evf_data;
-    int i;
-
-    /* Find free socket */
-    for (i = 0; i < UDPRDMA_MAX_SOCKETS; i++) {
-        if (sockets[i].udp_socket == NULL) {
-            s = &sockets[i];
-            break;
+    struct udprdma_socket *s = arg;
+    iop_sys_clock_t clk;
+    for (;;) {
+        uint32_t wait = conn_poll(&s->c), now = op_now(s), since;
+        since = now - s->last_stats_us;
+        if (since >= STATS_PERIOD_US) {
+            s->last_stats_us = now;
+            udprdma_stats_tick(s);
+            since = 0;
         }
+        if (wait > STATS_PERIOD_US - since)
+            wait = STATS_PERIOD_US - since;
+        if (wait == 0)
+            continue;
+        if (wait < 200)
+            wait = 200;
+        USec2SysClock(wait, &clk);
+        SetAlarm(&clk, alarm_cb, s);
+        WaitEventFlag(s->net_ef, NET_EF_WORK, WEF_OR | WEF_CLEAR, NULL);
+        CancelAlarm(alarm_cb, s);
     }
+}
 
-    if (s == NULL) {
-        M_DEBUG("udprdma_create: no free socket\n");
+/* ---- public API ---- */
+
+static uint32_t mix32(uint32_t x)
+{
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return x;
+}
+
+udprdma_socket_t *udprdma_create(uint16_t port)
+{
+    struct udprdma_socket *s = &g_sock;
+    iop_event_t ef;
+    iop_sema_t sem;
+    if (s->udp != NULL)
         return NULL;
-    }
-
-    /* Initialize socket structure */
     memset(s, 0, sizeof(*s));
     s->port = port ? port : UDPFS_PORT;
-    s->service_id = service_id;
-    s->state = STATE_INIT;
-
-    /* Bind UDP socket */
-    s->udp_socket = udp_bind(s->port, _ist, s);
-    if (s->udp_socket == NULL) {
-        M_DEBUG("udprdma_create: udp_bind failed\n");
+    ef.attr = 0;
+    ef.option = 0;
+    ef.bits = 0;
+    s->net_ef = CreateEventFlag(&ef);
+    ef.attr = EA_MULTI; /* several callers may wait on their slot bits */
+    s->req_ef = CreateEventFlag(&ef);
+    sem.attr = 0;
+    sem.option = 0;
+    sem.initial = 1;
+    sem.max = 1;
+    s->mut_sema = CreateSema(&sem);
+    if (s->net_ef <= 0 || s->req_ef <= 0 || s->mut_sema <= 0)
         return NULL;
-    }
-
-    /* Create event flag */
-    evf_data.attr = 0;
-    evf_data.option = 0;
-    evf_data.bits = 0;
-    s->event_flag = CreateEventFlag(&evf_data);
-    if (s->event_flag <= 0) {
-        M_DEBUG("udprdma_create: CreateEventFlag failed\n");
-        s->udp_socket = NULL;
+    s->tx_ip = 0xFFFFFFFF;
+    s->tx_port = W2_DISCOVERY_PORT;
+    udp_packet_init(&s->tx.pkt, s->tx_ip, s->tx_port);
+    s->udp = udp_bind(s->port, _ist, s);
+    if (s->udp == NULL)
         return NULL;
-    }
-
-    /* Initialize packet headers */
-    udp_packet_init((udp_packet_t *)&s->pkt_disc, IP_ADDR(255,255,255,255), s->port);
-    udp_packet_init((udp_packet_t *)&s->pkt_data, IP_ADDR(255,255,255,255), s->port);
-
-    M_DEBUG("udprdma_create: socket created on port 0x%04X, service 0x%04X\n",
-        s->port, s->service_id);
-
     return s;
 }
 
-void udprdma_destroy(udprdma_socket_t *socket)
+void udprdma_destroy(udprdma_socket_t *s)
 {
-    if (socket == NULL) return;
-
-    if (socket->event_flag > 0) {
-        DeleteEventFlag(socket->event_flag);
-    }
-
-    /* Note: UDP socket cleanup not implemented in ministack */
-    socket->udp_socket = NULL;
-    socket->event_flag = 0;
-    socket->state = STATE_INIT;
+    if (s == NULL)
+        return;
+    conn_stop(&s->c);
+    /* ministack cannot unbind; the network thread stays (module exit only
+     * happens when the connect failed and the module unloads). */
 }
 
-int udprdma_discover(udprdma_socket_t *socket, uint32_t timeout_ms)
+int udprdma_connect(udprdma_socket_t *s, uint16_t hint, uint32_t timeout_ms)
 {
-    iop_sys_clock_t clock;
-    uint32_t evf_bits;
-    int retries;
+    conn_ops_t ops;
+    iop_thread_t thp;
+    iop_sys_clock_t clk;
+    uint32_t seed, t0, id;
+    const uint8_t *mac;
 
-    if (socket == NULL) return UDPRDMA_ERR_INVAL;
+    if (s == NULL)
+        return UDPRDMA_ERR_INVAL;
+    mac = s->tx.pkt.eth.addr_src; /* filled by udp_packet_init */
+    /* R14a: >= 32 random bits per boot: timer, MAC, stack address, mixed. */
+    GetSystemTime(&clk);
+    seed = mix32(clk.lo ^ (clk.hi << 16));
+    seed = mix32(seed ^ ((uint32_t)mac[2] << 24 | (uint32_t)mac[3] << 16 | (uint32_t)mac[4] << 8 | mac[5]));
+    seed = mix32(seed ^ (uint32_t)&clk ^ ((uint32_t)mac[0] << 8 | mac[1]));
+    id = seed;
+    GetSystemTime(&clk); /* a few more timer bits for the epoch */
+    seed = mix32(seed ^ clk.lo);
 
-    if (timeout_ms == 0) timeout_ms = UDPRDMA_DISC_TIMEOUT_US / 1000;
+    ops.ctx = s;
+    ops.send = op_send;
+    ops.now_us = op_now;
+    ops.wake = op_wake;
+    ops.copy = op_copy;
+    ops.lock = op_lock;
+    ops.unlock = op_unlock;
+    conn_init(&s->c, &ops, id, (uint8_t)seed, 0xFFFFFFFF, W2_DISCOVERY_PORT);
 
-    socket->state = STATE_DISCOVERING;
-
-    for (retries = 0; retries < UDPRDMA_MAX_RETRIES; retries++) {
-        /* Send discovery broadcast */
-        _send_discovery(socket);
-
-        /* Set timeout */
-        USec2SysClock(timeout_ms * 1000 / UDPRDMA_MAX_RETRIES, &clock);
-        SetAlarm(&clock, _timeout_cb, socket);
-
-        /* Wait for response or timeout */
-        WaitEventFlag(socket->event_flag, EF_RX_INFO | EF_TIMEOUT,
-            WEF_OR | WEF_CLEAR, &evf_bits);
-
-        CancelAlarm(_timeout_cb, socket);
-        M_DEBUG("udprdma_discover: evf_bits=0x%X\n", evf_bits);
-
-        if (evf_bits & EF_RX_INFO) {
-            /* Got INFORM response */
-            socket->state = STATE_CONNECTED;
-            M_DEBUG("udprdma_discover: connected to %d.%d.%d.%d:%d\n",
-                (socket->peer_ip >> 24) & 0xFF,
-                (socket->peer_ip >> 16) & 0xFF,
-                (socket->peer_ip >>  8) & 0xFF,
-                (socket->peer_ip >>  0) & 0xFF,
-                socket->port);
-                
-            /* Update packet destination to peer */
-            udp_packet_init((udp_packet_t *)&socket->pkt_data, socket->peer_ip, socket->port);
-
-            return UDPRDMA_OK;
-        }
-
-        M_DEBUG("udprdma_discover: retry %d\n", retries + 1);
+    if (s->net_tid <= 0) {
+        thp.attr = TH_C;
+        thp.option = 0;
+        thp.thread = net_thread;
+        thp.stacksize = NET_THREAD_STACK;
+        thp.priority = NET_THREAD_PRIO;
+        s->net_tid = CreateThread(&thp);
+        if (s->net_tid <= 0)
+            return UDPRDMA_ERR_NOSOCKET;
+        s->last_stats_us = op_now(s);
+        StartThread(s->net_tid, s);
     }
-
-    socket->state = STATE_DISCONNECTED;
-    return UDPRDMA_ERR_TIMEOUT;
-}
-
-void udprdma_inform(udprdma_socket_t *socket)
-{
-    if (socket == NULL) return;
-    _send_inform(socket);
-}
-
-int udprdma_send(udprdma_socket_t *socket, const void *data, uint32_t size)
-{
-    iop_sys_clock_t clock;
-    uint32_t evf_bits;
-    uint16_t sent_seq_nr;
-    int retries;
-
-    if (socket == NULL || data == NULL) return UDPRDMA_ERR_INVAL;
-    if (size == 0) return UDPRDMA_OK;
-    if (size > UDPRDMA_MAX_PAYLOAD) size = UDPRDMA_MAX_PAYLOAD;
-
-    if (socket->state != STATE_CONNECTED) {
-        return UDPRDMA_ERR_NOTCONN;
-    }
-
-    /* Clear stale EF_RX_ACK left over from multi-packet receive */
-    ClearEventFlag(socket->event_flag, ~EF_RX_ACK);
-
-    for (retries = 0; retries < UDPRDMA_MAX_RETRIES; retries++) {
-        /* Send data and remember sequence number */
-        sent_seq_nr = socket->tx_seq_nr;
-        _send_data(socket, data, size);
-
-        /* Set timeout */
-        USec2SysClock(UDPRDMA_RETX_TIMEOUT_US, &clock);
-        SetAlarm(&clock, _timeout_cb, socket);
-
-        /* Wait for ACK or timeout - no WEF_CLEAR to preserve EF_RX_FIN */
-        WaitEventFlag(socket->event_flag, EF_RX_ACK | EF_TIMEOUT,
-            WEF_OR, &evf_bits);
-
-        CancelAlarm(_timeout_cb, socket);
-        ClearEventFlag(socket->event_flag, ~(EF_RX_ACK | EF_TIMEOUT));
-
-        if (evf_bits & EF_RX_ACK) {
-            int16_t diff = (int16_t)((socket->tx_seq_nr_acked - sent_seq_nr) & 0xFFF);
-            if (diff >= 0 || diff < -2048) {
-                return UDPRDMA_OK;
-            }
-            M_PRINTF("send: stale ACK acked=%d sent=%d, retry %d\n",
-                socket->tx_seq_nr_acked, sent_seq_nr, retries + 1);
-        }
-
-        if (evf_bits & EF_TIMEOUT) {
-            M_PRINTF("send: timeout seq=%d, retry %d\n", sent_seq_nr, retries + 1);
-        }
-
-        /* Restore sequence number for retransmit */
-        socket->tx_seq_nr = sent_seq_nr;
-    }
-
-    M_PRINTF("send: max retries exceeded, disconnecting\n");
-    socket->state = STATE_DISCONNECTED;
-    return UDPRDMA_ERR_NACK;
-}
-
-int udprdma_send_ll(udprdma_socket_t *socket,
-                    const void *app_hdr, uint32_t app_hdr_size,
-                    const void *data, uint32_t data_size)
-{
-    iop_sys_clock_t clock;
-    uint32_t evf_bits;
-    uint16_t sent_seq_nr;
-    int retries;
-
-    if (socket == NULL || app_hdr == NULL || data == NULL) return UDPRDMA_ERR_INVAL;
-    if (app_hdr_size > UDPRDMA_MAX_APP_HDR) return UDPRDMA_ERR_INVAL;
-    if (app_hdr_size + data_size == 0) return UDPRDMA_OK;
-
-    if (socket->state != STATE_CONNECTED) {
-        return UDPRDMA_ERR_NOTCONN;
-    }
-
-    /* Clear stale EF_RX_ACK left over from multi-packet receive */
-    ClearEventFlag(socket->event_flag, ~EF_RX_ACK);
-
-    for (retries = 0; retries < UDPRDMA_MAX_RETRIES; retries++) {
-        sent_seq_nr = socket->tx_seq_nr;
-        _send_data_ll(socket, app_hdr, app_hdr_size, data, data_size);
-
-        USec2SysClock(UDPRDMA_RETX_TIMEOUT_US, &clock);
-        SetAlarm(&clock, _timeout_cb, socket);
-
-        /* Wait for ACK or timeout - no WEF_CLEAR to preserve EF_RX_FIN */
-        WaitEventFlag(socket->event_flag, EF_RX_ACK | EF_TIMEOUT,
-            WEF_OR, &evf_bits);
-
-        CancelAlarm(_timeout_cb, socket);
-        ClearEventFlag(socket->event_flag, ~(EF_RX_ACK | EF_TIMEOUT));
-
-        if (evf_bits & EF_RX_ACK) {
-            int16_t diff = (int16_t)((socket->tx_seq_nr_acked - sent_seq_nr) & 0xFFF);
-            if (diff >= 0 || diff < -2048) {
-                return UDPRDMA_OK;
-            }
-            M_PRINTF("send_ll: stale ACK acked=%d sent=%d, retry %d\n",
-                socket->tx_seq_nr_acked, sent_seq_nr, retries + 1);
-        }
-
-        if (evf_bits & EF_TIMEOUT) {
-            M_PRINTF("send_ll: timeout seq=%d, retry %d\n", sent_seq_nr, retries + 1);
-        }
-
-        socket->tx_seq_nr = sent_seq_nr;
-    }
-
-    M_PRINTF("send_ll: max retries exceeded, disconnecting\n");
-    socket->state = STATE_DISCONNECTED;
-    return UDPRDMA_ERR_NACK;
-}
-
-int udprdma_recv(udprdma_socket_t *socket, void *buffer, uint32_t size, uint32_t timeout_ms)
-{
-    iop_sys_clock_t clock;
-    uint32_t evf_bits;
-
-    if (socket == NULL || buffer == NULL) return UDPRDMA_ERR_INVAL;
-    if (size == 0) return 0;
-
-    if (socket->state != STATE_CONNECTED) {
-        return UDPRDMA_ERR_NOTCONN;
-    }
-
-    if (timeout_ms == 0) timeout_ms = 5000;
-
-    /* Setup receive state (skip if already configured by set_rx_buffer) */
-    if (socket->rx_buffer == NULL) {
-        socket->rx_buffer = buffer;
-        socket->rx_buffer_size = size;
-        socket->rx_received = 0;
-    }
-
-    /* Wait for FIN/buffer full, NACK (out-of-order), or timeout */
-    while (1) {
-        USec2SysClock(timeout_ms * 1000, &clock);
-        SetAlarm(&clock, _timeout_cb, socket);
-
-        WaitEventFlag(socket->event_flag,
-            EF_RX_FIN | EF_RX_NACK | EF_RX_WINDOW | EF_TIMEOUT,
-            WEF_OR | WEF_CLEAR, &evf_bits);
-
-        CancelAlarm(_timeout_cb, socket);
-
-        if (evf_bits & EF_RX_FIN) {
-            _send_ack(socket, 1);
-            int result = socket->rx_received;
-            socket->rx_buffer = NULL;
-            socket->rx_hdr_buffer = NULL;
-            return result;
-        }
-
-        if (evf_bits & EF_RX_NACK) {
-            _send_ack(socket, 0);
-            continue;
-        }
-
-        if (evf_bits & EF_RX_WINDOW) {
-            _send_ack(socket, 1);
-            continue;
-        }
-
-        if (evf_bits & EF_TIMEOUT) {
-            M_PRINTF("recv: timeout, received=%d/%d\n",
-                socket->rx_received, socket->rx_buffer_size);
-            socket->rx_buffer = NULL;
-            socket->rx_hdr_buffer = NULL;
-            socket->state = STATE_DISCONNECTED;
+    conn_start(&s->c, hint);
+    t0 = op_now(s);
+    while (conn_state(&s->c) != CONN_S_UP) {
+        if (op_now(s) - t0 >= timeout_ms * 1000u) {
+            conn_stop(&s->c);
             return UDPRDMA_ERR_TIMEOUT;
         }
+        DelayThread(20 * 1000);
+    }
+    M_DEBUG("udprdma: session %08x up, payload %u\n", id, s->c.payload);
+    return UDPRDMA_OK;
+}
+
+int udprdma_is_connected(udprdma_socket_t *s)
+{
+    int st;
+    if (s == NULL)
+        return 0;
+    st = conn_state(&s->c);
+    return st == CONN_S_UP || st == CONN_S_RESUMING;
+}
+
+uint32_t udprdma_get_peer_ip(udprdma_socket_t *s)
+{
+    return s ? s->c.peer_ip : 0;
+}
+
+uint16_t udprdma_get_payload(udprdma_socket_t *s)
+{
+    return s ? s->c.payload : 0;
+}
+
+uint32_t udprdma_session_gen(udprdma_socket_t *s)
+{
+    return s ? conn_session_gen(&s->c) : 0;
+}
+
+static int map_err(int r)
+{
+    switch (r) {
+        case CONN_ENOSLOT:
+            return UDPRDMA_ERR_NOBUF;
+        case CONN_EBUSY:
+            return UDPRDMA_ERR_BUSY;
+        case CONN_ESESSION:
+            return UDPRDMA_ERR_SESSION;
+        case CONN_ESHORT:
+            return UDPRDMA_ERR_SHORT;
+        case CONN_ENOTCONN:
+            return UDPRDMA_ERR_NOTCONN;
+        default:
+            return r < 0 ? UDPRDMA_ERR_INVAL : r;
     }
 }
 
-int udprdma_is_connected(udprdma_socket_t *socket)
+int udprdma_post_recv(udprdma_socket_t *s, uint32_t *request_id, void *buf, uint32_t size,
+                      void *app_hdr, uint32_t app_hdr_size)
 {
-    if (socket == NULL) return 0;
-    return socket->state == STATE_CONNECTED ? 1 : 0;
+    int r;
+    if (s == NULL || request_id == NULL)
+        return UDPRDMA_ERR_INVAL;
+    r = conn_post(&s->c, buf, size, app_hdr, app_hdr_size, request_id);
+    return r < 0 ? map_err(r) : UDPRDMA_OK;
 }
 
-uint32_t udprdma_get_peer_ip(udprdma_socket_t *socket)
+int udprdma_send_msg(udprdma_socket_t *s, uint32_t request_id, const void *app_hdr,
+                     uint32_t app_hdr_size, const void *data, uint32_t data_size, uint32_t flags)
 {
-    if (socket == NULL) return 0;
-    return socket->peer_ip;
+    int r;
+    if (s == NULL)
+        return UDPRDMA_ERR_INVAL;
+    r = conn_send(&s->c, request_id, app_hdr, app_hdr_size, data, data_size,
+                  (flags & UDPRDMA_F_MUTATING) != 0);
+    return r < 0 ? map_err(r) : UDPRDMA_OK;
 }
 
-void udprdma_set_rx_buffer(udprdma_socket_t *socket, void *buffer, uint32_t size)
+typedef struct
 {
-    if (socket == NULL) return;
-    socket->rx_buffer = buffer;
-    socket->rx_buffer_size = size;
-    socket->rx_received = 0;
-    socket->rx_window_count = 0;
-    socket->rx_nack_sent = 0;
+    int ef;
+    uint32_t bit;
+    volatile int fired;
+} wait_alarm_t;
+
+static unsigned int wait_alarm_cb(void *arg)
+{
+    wait_alarm_t *w = arg;
+    w->fired = 1;
+    iSetEventFlag(w->ef, w->bit);
+    return 0;
 }
 
-void udprdma_set_rx_app_header(udprdma_socket_t *socket, void *hdr_buf, uint32_t hdr_size)
+int udprdma_wait_recv(udprdma_socket_t *s, uint32_t request_id, uint32_t timeout_ms,
+                      uint32_t *app_hdr_len)
 {
-    if (socket == NULL) return;
-    socket->rx_hdr_buffer = hdr_buf;
-    socket->rx_hdr_size = hdr_size;
-    socket->rx_hdr_received = 0;
+    wait_alarm_t w;
+    iop_sys_clock_t clk;
+    u32 bits;
+    int slot, r;
+    if (s == NULL)
+        return UDPRDMA_ERR_INVAL;
+    slot = conn_slot_of(&s->c, request_id);
+    if (slot < 0)
+        return UDPRDMA_ERR_INVAL;
+    w.ef = s->req_ef;
+    w.bit = CONN_WAKE_SLOT(slot);
+    w.fired = 0;
+    if (timeout_ms) {
+        USec2SysClock(timeout_ms * 1000u, &clk);
+        SetAlarm(&clk, wait_alarm_cb, &w);
+    }
+    for (;;) {
+        /* Clear our bit before checking: a wake after the check stays set. */
+        ClearEventFlag(s->req_ef, ~w.bit);
+        r = conn_take(&s->c, request_id, app_hdr_len);
+        if (r != CONN_EAGAIN)
+            break;
+        if (w.fired) {
+            r = UDPRDMA_ERR_TIMEOUT;
+            break;
+        }
+        WaitEventFlag(s->req_ef, w.bit, WEF_OR, &bits);
+    }
+    if (timeout_ms)
+        CancelAlarm(wait_alarm_cb, &w);
+    return r == UDPRDMA_ERR_TIMEOUT ? r : map_err(r);
+}
+
+int udprdma_cancel_recv(udprdma_socket_t *s, uint32_t request_id)
+{
+    int r;
+    if (s == NULL)
+        return UDPRDMA_ERR_INVAL;
+    /* EBUSY: the RX thread is copying into the buffer; let it finish. */
+    while ((r = conn_cancel(&s->c, request_id)) == CONN_EBUSY)
+        DelayThread(100);
+    return r < 0 ? map_err(r) : UDPRDMA_OK;
+}
+
+int udprdma_call(udprdma_socket_t *s, const void *app_hdr, uint32_t app_hdr_size,
+                 const void *data, uint32_t data_size, void *rbuf, uint32_t rbuf_size,
+                 void *reply_hdr, uint32_t reply_hdr_size, uint32_t flags, uint32_t *reply_hdr_len)
+{
+    uint32_t id;
+    int r;
+    if (s == NULL)
+        return UDPRDMA_ERR_INVAL;
+    if (flags & UDPRDMA_F_MUTATING)
+        WaitSema(s->mut_sema); /* R13: one mutating request outstanding */
+    r = udprdma_post_recv(s, &id, rbuf, rbuf_size, reply_hdr, reply_hdr_size);
+    if (r == UDPRDMA_OK) {
+        r = udprdma_send_msg(s, id, app_hdr, app_hdr_size, data, data_size, flags);
+        if (r != UDPRDMA_OK)
+            udprdma_cancel_recv(s, id);
+        else
+            r = udprdma_wait_recv(s, id, 0, reply_hdr_len);
+    }
+    if (flags & UDPRDMA_F_MUTATING)
+        SignalSema(s->mut_sema);
+    return r;
+}
+
+void udprdma_stats_tick(udprdma_socket_t *s)
+{
+    /* Task 12 (NSTAT, R15): format conn_get_stats() and send it. */
+    (void)s;
 }

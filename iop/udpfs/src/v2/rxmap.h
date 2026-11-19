@@ -34,6 +34,12 @@ void rxmap_init(rxmap_t *m, uint16_t first_seq, uint16_t npkts_max);
  */
 int rxmap_mark(rxmap_t *m, uint16_t seq);
 
+/*
+ * Classify seq without changing the map: 1 new, 0 duplicate, -1 outside
+ * the window (same meaning as rxmap_mark's return).
+ */
+int rxmap_check(const rxmap_t *m, uint16_t seq);
+
 /* cum and the SACK bitmap: bit i of (hi:lo) = seq cum+1+i received. */
 void rxmap_ack(const rxmap_t *m, uint16_t *cum, uint32_t *sack_lo, uint32_t *sack_hi);
 

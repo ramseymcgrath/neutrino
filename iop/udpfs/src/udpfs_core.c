@@ -1,8 +1,11 @@
 /*
- * UDPFS Core - File System Protocol over UDPRDMA
+ * UDPFS Core - File System Protocol over UDPRDMA v2
  *
- * Core protocol implementation for UDPFS.
- * Handles all UDPRDMA communication, message framing, retry logic, and chunking.
+ * Each request and each reply is one v2 message (spec "UDPFS over v2"):
+ * the fixed UDPFS struct in the app header, paths / file bytes / DREAD
+ * names in the message data. Offset READ (20 B), BREAD and GETSTAT are
+ * non-mutating and may pipeline; everything else is mutating and goes
+ * through udprdma_call's R13 serialization.
  */
 
 #include <errno.h>
@@ -15,279 +18,131 @@
 #include "udprdma.h"
 #include "main.h"
 
+#define CONNECT_TIMEOUT_MS 5000
+#define MAX_WRITE_MSG      (64 * 1024) /* spec: writes of <= 64 KiB recommended */
 
-/* State */
 static udprdma_socket_t *g_socket = NULL;
 
-/* Shared buffer for write completion replies (BD and FHI) */
-static uint8_t g_write_rx_buf[sizeof(udpfs_msg_write_done_t)] __attribute__((aligned(4)));
+/*
+ * Request helpers.
+ * hdr/data go out as one message; the reply's app header lands in rhdr and
+ * its data in rbuf. Returns the reply data length, or a negative errno
+ * (-EIO for transport errors and session loss).
+ */
+static int _call(const void *hdr, uint32_t hdr_len, const void *data, uint32_t data_len,
+                 void *rbuf, uint32_t rbuf_len, void *rhdr, uint32_t rhdr_len, int mutating,
+                 uint32_t *got_hdr)
+{
+    uint32_t gh = 0;
+    int r = udprdma_call(g_socket, hdr, hdr_len, data, data_len, rbuf, rbuf_len, rhdr, rhdr_len,
+                         mutating ? UDPRDMA_F_MUTATING : 0, &gh);
+    if (got_hdr)
+        *got_hdr = gh;
+    if (r < 0) {
+        M_DEBUG("udpfs: request 0x%02x failed: %d\n", ((const uint8_t *)hdr)[0], r);
+        return -EIO;
+    }
+    return r;
+}
 
 /*
- * IOMAN-specific buffers and helpers
+ * Handles. Server handles are server-wide (R11); after a session loss
+ * (R14b) every handle of the old session is invalid. Handles this module
+ * opened are tracked with their session generation (and, for IOMAN, the
+ * file position used for offset READ/WRITE). Handles opened elsewhere (the
+ * EE loader, for FHI) are valid only while no session was lost.
  */
+#define MAX_TRACKED 16
+typedef struct
+{
+    int32_t handle;
+    uint32_t gen;
+    int64_t pos;
+    uint8_t used;
+} tracked_t;
+static tracked_t g_handles[MAX_TRACKED];
+
+static tracked_t *_track_find(int32_t h)
+{
+    int i;
+    for (i = 0; i < MAX_TRACKED; i++)
+        if (g_handles[i].used && g_handles[i].handle == h)
+            return &g_handles[i];
+    return NULL;
+}
+
+static int _handle_ok(int32_t h)
+{
+    tracked_t *t;
+    if (h < 0)
+        return 0;
+    t = _track_find(h);
+    if (t)
+        return t->gen == udprdma_session_gen(g_socket);
+    return udprdma_session_gen(g_socket) == 0;
+}
+
 #ifdef FEATURE_UDPFS_IOMAN
-
-/* Buffers for send/recv - must be 4-byte aligned
- * TX: max OPEN_REQ(8) + path(256) + padding = 264 bytes
- * RX: max DREAD_REPLY(48) + name(256) + padding = 304 bytes
- */
-static uint8_t g_tx_buf[272] __attribute__((aligned(4)));
-static uint8_t g_rx_buf[312] __attribute__((aligned(4)));
-
-/*
- * Helper: pad a path length to 4-byte boundary
- */
-static uint32_t _padded_len(uint32_t len)
+static void _track_add(int32_t h, int64_t pos)
 {
-    return (len + 3) & ~3;
+    int i;
+    tracked_t *t = _track_find(h);
+    for (i = 0; t == NULL && i < MAX_TRACKED; i++)
+        if (!g_handles[i].used)
+            t = &g_handles[i];
+    if (t == NULL)
+        t = &g_handles[h % MAX_TRACKED]; /* full: evict (it falls back to gen 0 rules) */
+    t->used = 1;
+    t->handle = h;
+    t->gen = udprdma_session_gen(g_socket);
+    t->pos = pos;
 }
 
-/*
- * Helper: send request and receive reply
- */
-static int _send_recv(const void *req, uint32_t req_size, void *reply, uint32_t reply_max, uint32_t timeout_ms)
+static void _track_del(int32_t h)
 {
-    int ret;
-
-    udprdma_set_rx_buffer(g_socket, reply, reply_max);
-
-    ret = udprdma_send(g_socket, req, req_size);
-    if (ret != UDPRDMA_OK) {
-        M_DEBUG("udpfs: send failed: %d\n", ret);
-        return ret;
-    }
-
-    ret = udprdma_recv(g_socket, reply, reply_max, timeout_ms);
-    if (ret < 0) {
-        M_DEBUG("udpfs: recv failed: %d\n", ret);
-        return ret;
-    }
-
-    return ret;
+    tracked_t *t = _track_find(h);
+    if (t)
+        t->used = 0;
 }
+#endif
 
 /*
- * Helper: send request and receive reply
- */
-static int _request(const void *req, uint32_t req_size, void *reply, uint32_t reply_max)
-{
-    int ret = _send_recv(req, req_size, reply, reply_max, 5000);
-    if (ret < 0) {
-        M_DEBUG("udpfs: request failed: %d\n", ret);
-        return -EIO;
-    }
-    return ret;
-}
-
-#endif /* FEATURE_UDPFS_IOMAN */
-
-/*
- * Helper: send request, receive RESULT_REPLY app header + DMA data.
- * Unified protocol for file read and block read.
- * Returns bytes received on success, 0 for EOF, negative on error.
- */
-static int _recv_with_result(udprdma_socket_t *socket, const void *req, uint32_t req_size, void *buffer, uint32_t size, uint32_t timeout_ms)
-{
-    udpfs_msg_result_reply_t result __attribute__((aligned(4)));
-    int ret;
-
-    udprdma_set_rx_app_header(socket, &result, sizeof(result));
-    udprdma_set_rx_buffer(socket, buffer, size);
-
-    ret = udprdma_send(socket, req, req_size);
-    if (ret != UDPRDMA_OK) {
-        M_DEBUG("udpfs: send failed: %d\n", ret);
-        return -EIO;
-    }
-
-    ret = udprdma_recv(socket, buffer, size, timeout_ms);
-    if (ret < 0) {
-        M_DEBUG("udpfs: recv failed: %d\n", ret);
-        return -EIO;
-    }
-
-    if (result.msg_type != UDPFS_MSG_RESULT_REPLY) {
-        M_DEBUG("udpfs: unexpected reply type 0x%02x\n", result.msg_type);
-        return -EIO;
-    }
-
-    if (result.result <= 0)
-        return result.result;  /* 0 = EOF, negative = error */
-
-    return result.result;  /* logical bytes read (not DMA-padded count) */
-}
-
-/*
- * Helper: path-based operation for mkdir/remove/rmdir.
- */
-#ifdef FEATURE_UDPFS_IOMAN
-static int _path_op(uint8_t msg_type, const char *path, uint16_t mode)
-{
-    udpfs_msg_path_req_t *req = (udpfs_msg_path_req_t *)g_tx_buf;
-    udpfs_msg_result_reply_t *reply = (udpfs_msg_result_reply_t *)g_rx_buf;
-    uint32_t path_len, padded;
-    int ret;
-
-    if (!udprdma_is_connected(g_socket))
-        return -EIO;
-
-    while (path[0] == '/' || path[0] == '\\')
-        path++;
-
-    path_len = strlen(path) + 1;
-    if (path_len > UDPFS_MAX_PATH)
-        return -ENAMETOOLONG;
-    padded = _padded_len(path_len);
-
-    req->msg_type = msg_type;
-    req->reserved = 0;
-    req->mode = mode;
-    memcpy(g_tx_buf + sizeof(udpfs_msg_path_req_t), path, path_len);
-    memset(g_tx_buf + sizeof(udpfs_msg_path_req_t) + path_len, 0, padded - path_len);
-
-    ret = _request(req, sizeof(udpfs_msg_path_req_t) + padded,
-                   reply, sizeof(udpfs_msg_result_reply_t));
-    if (ret < 0)
-        return ret;
-
-    return reply->result;
-}
-#endif /* FEATURE_UDPFS_IOMAN */
-
-/*
- * Shared write helper: sends request + data chunks + waits for completion
- * req_header: WRITE_REQ (12 bytes) or BWRITE_REQ (16 bytes)
- * req_size: size of request header
- * data: buffer to write
- * total_size: total bytes to write
- */
-static int _write_with_combined_header(udprdma_socket_t *socket, const void *req_header, uint32_t req_size, const void *data, uint32_t total_size)
-{
-    udpfs_msg_write_data_t data_hdr;
-    udpfs_msg_write_done_t *done = (udpfs_msg_write_done_t *)g_write_rx_buf;
-    uint8_t combined_hdr[24] __attribute__((aligned(4))); /* Max: BWRITE_REQ(16) + WRITE_DATA(8) */
-    const uint8_t *buf_ptr = (const uint8_t *)data;
-    uint32_t max_chunk_data = UDPFS_MAX_PAYLOAD - sizeof(udpfs_msg_write_data_t);
-    uint16_t total_chunks = (total_size + max_chunk_data - 1) / max_chunk_data;
-    uint32_t first_chunk_size = total_size > max_chunk_data ? max_chunk_data : total_size;
-    uint32_t sent;
-    uint16_t chunk_nr;
-    int ret;
-
-    /* Build first WRITE_DATA header */
-    data_hdr.msg_type = UDPFS_MSG_WRITE_DATA;
-    data_hdr.reserved = 0;
-    data_hdr.chunk_nr = 0;
-    data_hdr.chunk_size = first_chunk_size;
-    data_hdr.total_chunks = total_chunks;
-
-    /* Set up receive buffer for WRITE_DONE before sending: server may send
-     * WRITE_DONE immediately after ACKing the first (and only) chunk, so
-     * rx_buffer must be ready before the IST can fire. */
-    udprdma_set_rx_buffer(socket, g_write_rx_buf, sizeof(g_write_rx_buf));
-
-    /* Combine request header + WRITE_DATA header as app header, first chunk as data */
-    memcpy(combined_hdr, req_header, req_size);
-    memcpy(combined_hdr + req_size, &data_hdr, sizeof(data_hdr));
-
-    ret = udprdma_send_ll(socket, combined_hdr, req_size + sizeof(data_hdr),
-        buf_ptr, first_chunk_size);
-    if (ret != UDPRDMA_OK) {
-        M_DEBUG("udpfs: write combined send failed: %d\n", ret);
-        return -EIO;
-    }
-
-    buf_ptr += first_chunk_size;
-    sent = first_chunk_size;
-
-    /* Send remaining chunks */
-    for (chunk_nr = 1; sent < total_size; chunk_nr++) {
-        uint32_t chunk_size = total_size - sent;
-        if (chunk_size > max_chunk_data)
-            chunk_size = max_chunk_data;
-
-        data_hdr.chunk_nr = chunk_nr;
-        data_hdr.chunk_size = chunk_size;
-
-        ret = udprdma_send_ll(socket, &data_hdr, sizeof(data_hdr),
-            buf_ptr, chunk_size);
-        if (ret != UDPRDMA_OK) {
-            M_DEBUG("udpfs: write chunk send failed: %d\n", ret);
-            return -EIO;
-        }
-
-        buf_ptr += chunk_size;
-        sent += chunk_size;
-    }
-
-    /* Wait for WRITE_DONE */
-    ret = udprdma_recv(socket, g_write_rx_buf, sizeof(*done), 5000);
-    if (ret < 0) {
-        M_DEBUG("udpfs: WRITE_DONE recv failed: %d\n", ret);
-        return -EIO;
-    }
-
-    if (done->msg_type != UDPFS_MSG_WRITE_DONE || done->result < 0) {
-        M_DEBUG("udpfs: write error: type=0x%02x result=%d\n",
-            done->msg_type, done->result);
-        return done->result < 0 ? done->result : -EIO;
-    }
-
-    return done->result;
-}
-
-
-/*
- * Core UDPFS initialization (socket + discovery)
+ * Core UDPFS initialization (socket + v2 HELLO / payload probe)
  */
 int udpfs_core_init(void)
 {
     int ret;
 
-    M_DEBUG("UDPFS: initializing core\n");
-
-    /* Create UDPRDMA socket */
-    g_socket = udprdma_create(UDPFS_PORT, UDPRDMA_SVC_UDPFS);
+    M_DEBUG("UDPFS: initializing core (UDPRDMA v2)\n");
+    g_socket = udprdma_create(UDPFS_PORT);
     if (g_socket == NULL) {
         M_DEBUG("UDPFS: failed to create socket\n");
         return -1;
     }
-
-    /* Discover server */
-    M_DEBUG("UDPFS: discovering server...\n");
-    ret = udprdma_discover(g_socket, 5000);
+    ret = udprdma_connect(g_socket, 0, CONNECT_TIMEOUT_MS);
     if (ret != UDPRDMA_OK) {
         M_DEBUG("UDPFS: server not found\n");
         udprdma_destroy(g_socket);
         g_socket = NULL;
         return -1;
     }
-
-    M_DEBUG("UDPFS: connected to %d.%d.%d.%d\n",
+    M_DEBUG("UDPFS: connected to %d.%d.%d.%d, payload %d\n",
         (udprdma_get_peer_ip(g_socket) >> 24) & 0xFF,
         (udprdma_get_peer_ip(g_socket) >> 16) & 0xFF,
         (udprdma_get_peer_ip(g_socket) >>  8) & 0xFF,
-        (udprdma_get_peer_ip(g_socket) >>  0) & 0xFF);
-
-    M_DEBUG("UDPFS: ready\n");
+        (udprdma_get_peer_ip(g_socket) >>  0) & 0xFF,
+        udprdma_get_payload(g_socket));
     return 0;
 }
 
-/*
- * Core UDPFS cleanup
- */
 void udpfs_core_exit(void)
 {
-    M_DEBUG("UDPFS: shutting down core\n");
     if (g_socket != NULL) {
         udprdma_destroy(g_socket);
         g_socket = NULL;
     }
 }
 
-/*
- * Query connection status
- */
 int udpfs_core_is_connected(void)
 {
     return udprdma_is_connected(g_socket);
@@ -298,337 +153,298 @@ int udpfs_core_is_connected(void)
  */
 #ifdef FEATURE_UDPFS_IOMAN
 
-/*
- * Open file or directory
- */
+static uint8_t g_path_buf[UDPFS_MAX_PATH + 4] __attribute__((aligned(4)));
+static uint8_t g_name_buf[UDPFS_MAX_PATH + 4] __attribute__((aligned(4)));
+
+/* Copy path (leading slashes stripped) into g_path_buf, NUL-padded to 4. */
+static int _path_data(const char *path, uint32_t *len)
+{
+    uint32_t n;
+    while (path[0] == '/' || path[0] == '\\')
+        path++;
+    n = strlen(path) + 1;
+    if (n > UDPFS_MAX_PATH)
+        return -ENAMETOOLONG;
+    memcpy(g_path_buf, path, n);
+    memset(g_path_buf + n, 0, ((n + 3) & ~3u) - n);
+    *len = (n + 3) & ~3u;
+    return 0;
+}
+
+static int _path_op(uint8_t msg_type, const char *path, uint16_t mode)
+{
+    udpfs_msg_path_req_t req;
+    udpfs_msg_result_reply_t reply;
+    uint32_t plen, gh;
+    int ret;
+
+    if (!udprdma_is_connected(g_socket))
+        return -EIO;
+    if ((ret = _path_data(path, &plen)) < 0)
+        return ret;
+    req.msg_type = msg_type;
+    req.reserved = 0;
+    req.mode = mode;
+    ret = _call(&req, sizeof(req), g_path_buf, plen, NULL, 0, &reply, sizeof(reply), 1, &gh);
+    if (ret < 0)
+        return ret;
+    if (gh < sizeof(reply) || reply.msg_type != UDPFS_MSG_RESULT_REPLY)
+        return -EIO;
+    return reply.result;
+}
+
 int udpfs_core_open(const char *path, int flags, int mode, int is_dir, int32_t *handle_out)
 {
-    udpfs_msg_open_req_t *req = (udpfs_msg_open_req_t *)g_tx_buf;
-    udpfs_msg_open_reply_t *reply = (udpfs_msg_open_reply_t *)g_rx_buf;
-    uint32_t path_len, padded;
+    udpfs_msg_open_req_t req;
+    uint8_t rbuf[60] __attribute__((aligned(4)));
+    udpfs_msg_open_reply_t *reply = (udpfs_msg_open_reply_t *)rbuf;
+    uint32_t plen, gh;
+    int64_t pos = 0;
     int ret;
 
     M_DEBUG("udpfs_core_open(%s, is_dir=%d)\n", path, is_dir);
-
     if (!udprdma_is_connected(g_socket))
         return -EIO;
-
-    /* Strip leading slashes */
-    while (path[0] == '/' || path[0] == '\\')
-        path++;
-
-    /* Build OPEN_REQ */
-    path_len = strlen(path) + 1;
-    if (path_len > UDPFS_MAX_PATH)
-        return -ENAMETOOLONG;
-
-    padded = _padded_len(path_len);
-
-    req->msg_type = UDPFS_MSG_OPEN_REQ;
-    req->is_dir = is_dir ? 1 : 0;
-    req->flags = flags;
-    req->mode = mode;
-    memcpy(g_tx_buf + sizeof(udpfs_msg_open_req_t), path, path_len);
-    memset(g_tx_buf + sizeof(udpfs_msg_open_req_t) + path_len, 0, padded - path_len);
-
-    ret = _request(req, sizeof(udpfs_msg_open_req_t) + padded,
-                   reply, sizeof(udpfs_msg_open_reply_t));
+    if ((ret = _path_data(path, &plen)) < 0)
+        return ret;
+    req.msg_type = UDPFS_MSG_OPEN_REQ;
+    req.is_dir = is_dir ? 1 : 0;
+    req.flags = flags;
+    req.mode = mode;
+    ret = _call(&req, sizeof(req), g_path_buf, plen, NULL, 0, rbuf, sizeof(rbuf), 1, &gh);
     if (ret < 0)
         return ret;
-
-    if (reply->msg_type != UDPFS_MSG_OPEN_REPLY || reply->handle < 0) {
-        M_DEBUG("udpfs: open failed: handle=%d\n", reply->handle);
-        return reply->handle < 0 ? reply->handle : -EIO;
-    }
-
+    if (gh < 20 || reply->msg_type != UDPFS_MSG_OPEN_REPLY)
+        return -EIO;
+    if (reply->handle < 0)
+        return reply->handle;
+    if (flags & 0x0100) /* O_APPEND: offset writes start at the end */
+        pos = (int64_t)(((uint64_t)reply->hisize << 32) | reply->size);
+    _track_add(reply->handle, pos);
     *handle_out = reply->handle;
-
-    M_DEBUG("udpfs: opened '%s' -> handle=%d, size=%u\n",
-        path, reply->handle, reply->size);
-
     return 0;
 }
 
-/*
- * Close file/directory
- */
 int udpfs_core_close(int32_t handle)
 {
-    udpfs_msg_close_req_t *req = (udpfs_msg_close_req_t *)g_tx_buf;
-    udpfs_msg_close_reply_t *reply = (udpfs_msg_close_reply_t *)g_rx_buf;
-
-    M_DEBUG("udpfs_core_close(handle=%d)\n", handle);
+    udpfs_msg_close_req_t req;
+    udpfs_msg_close_reply_t reply;
 
     if (!udprdma_is_connected(g_socket))
         return -EIO;
-
-    if (handle < 0)
+    if (!_handle_ok(handle)) {
+        _track_del(handle);
         return -EBADF;
-
-    req->msg_type = UDPFS_MSG_CLOSE_REQ;
-    req->reserved[0] = 0;
-    req->reserved[1] = 0;
-    req->reserved[2] = 0;
-    req->handle = handle;
-
-    _request(req, sizeof(udpfs_msg_close_req_t),
-             reply, sizeof(udpfs_msg_close_reply_t));
-
+    }
+    req.msg_type = UDPFS_MSG_CLOSE_REQ;
+    req.reserved[0] = req.reserved[1] = req.reserved[2] = 0;
+    req.handle = handle;
+    _call(&req, sizeof(req), NULL, 0, NULL, 0, &reply, sizeof(reply), 1, NULL);
+    _track_del(handle);
     return 0;
 }
 
-/*
- * Read from file
- */
+/* Offset READ at the tracked position (64 KiB per request, sequential). */
 int udpfs_core_read(int32_t handle, void *buffer, int size)
 {
-    int total_read = 0;
-    int ret;
+    tracked_t *t;
+    int total = 0;
 
     if (!udprdma_is_connected(g_socket))
         return -EIO;
-
-    if (handle < 0)
+    if (!_handle_ok(handle) || (t = _track_find(handle)) == NULL)
         return -EBADF;
-
-    M_DEBUG("udpfs_core_read(handle=%d, %d bytes)\n", handle, size);
-
     while (size > 0) {
-        udpfs_msg_read_req_t req;
-        int chunk_size = size > UDPFS_MAX_READ ? UDPFS_MAX_READ : size;
+        udpfs_msg_rw_req_v2_t req;
+        udpfs_msg_result_reply_t res;
+        uint32_t gh;
+        int chunk = size > UDPFS_MAX_READ ? UDPFS_MAX_READ : size, ret;
 
         req.msg_type = UDPFS_MSG_READ_REQ;
-        req.reserved[0] = 0;
-        req.reserved[1] = 0;
-        req.reserved[2] = 0;
+        req.reserved[0] = req.reserved[1] = req.reserved[2] = 0;
         req.handle = handle;
-        req.size = chunk_size;
-
-        ret = _recv_with_result(g_socket, &req, sizeof(req), buffer, chunk_size, 30000);
-
-        if (ret < 0) {
-            return total_read > 0 ? total_read : -EIO;
-        }
-
-        if (ret == 0)
-            break;  /* EOF */
-
-        total_read += ret;
-        buffer = (uint8_t *)buffer + ret;
-        size -= ret;
-
-        if (ret < chunk_size)
-            break;  /* Short read = EOF */
+        req.size = chunk;
+        req.offset_lo = (uint32_t)t->pos;
+        req.offset_hi = (uint32_t)((uint64_t)t->pos >> 32);
+        ret = _call(&req, sizeof(req), NULL, 0, buffer, chunk, &res, sizeof(res), 0, &gh);
+        if (ret < 0 || gh < sizeof(res) || res.msg_type != UDPFS_MSG_RESULT_REPLY)
+            return total > 0 ? total : -EIO;
+        if (res.result < 0)
+            return total > 0 ? total : res.result;
+        if (res.result == 0)
+            break;
+        t->pos += res.result;
+        total += res.result;
+        buffer = (uint8_t *)buffer + res.result;
+        size -= res.result;
+        if (res.result < chunk)
+            break; /* short read = EOF */
     }
-
-    return total_read;
+    return total;
 }
 
-/*
- * Write to file
- */
+/* Offset WRITEs at the tracked position, split into <= 64 KiB messages. */
 int udpfs_core_write(int32_t handle, const void *buffer, int size)
 {
-    udpfs_msg_write_req_t req;
+    tracked_t *t;
+    int total = 0;
 
     if (!udprdma_is_connected(g_socket))
         return -EIO;
-
-    if (handle < 0)
+    if (!_handle_ok(handle) || (t = _track_find(handle)) == NULL)
         return -EBADF;
+    while (size > 0) {
+        udpfs_msg_rw_req_v2_t req;
+        udpfs_msg_write_done_t done;
+        uint32_t gh;
+        int chunk = size > MAX_WRITE_MSG ? MAX_WRITE_MSG : size, ret;
 
-    M_DEBUG("udpfs_core_write(handle=%d, %d bytes)\n", handle, size);
-
-    /* Build WRITE_REQ */
-    req.msg_type = UDPFS_MSG_WRITE_REQ;
-    req.reserved[0] = 0;
-    req.reserved[1] = 0;
-    req.reserved[2] = 0;
-    req.handle = handle;
-    req.size = size;
-
-    /* Use shared write helper */
-    return _write_with_combined_header(g_socket, &req, sizeof(req), buffer, size);
+        req.msg_type = UDPFS_MSG_WRITE_REQ;
+        req.reserved[0] = req.reserved[1] = req.reserved[2] = 0;
+        req.handle = handle;
+        req.size = chunk;
+        req.offset_lo = (uint32_t)t->pos;
+        req.offset_hi = (uint32_t)((uint64_t)t->pos >> 32);
+        ret = _call(&req, sizeof(req), buffer, chunk, NULL, 0, &done, sizeof(done), 1, &gh);
+        if (ret < 0 || gh < sizeof(done) || done.msg_type != UDPFS_MSG_WRITE_DONE)
+            return total > 0 ? total : -EIO;
+        if (done.result < 0)
+            return total > 0 ? total : done.result;
+        t->pos += done.result;
+        total += done.result;
+        if (done.result < chunk)
+            break;
+        buffer = (const uint8_t *)buffer + chunk;
+        size -= chunk;
+    }
+    return total;
 }
 
-/*
- * Seek in file
- */
+/* SEEK_SET/SEEK_CUR are local (offset I/O never moves the server position);
+ * SEEK_END asks the server for the size. */
 int64_t udpfs_core_lseek(int32_t handle, int64_t offset, int whence)
 {
-    udpfs_msg_lseek_req_t *req = (udpfs_msg_lseek_req_t *)g_tx_buf;
-    udpfs_msg_lseek_reply_t *reply = (udpfs_msg_lseek_reply_t *)g_rx_buf;
+    udpfs_msg_lseek_req_t req;
+    udpfs_msg_lseek_reply_t reply;
+    tracked_t *t;
+    int64_t pos;
+    uint32_t gh;
     int ret;
 
     if (!udprdma_is_connected(g_socket))
         return -EIO;
-
-    if (handle < 0)
+    if (!_handle_ok(handle) || (t = _track_find(handle)) == NULL)
         return -EBADF;
-
-    M_DEBUG("udpfs_core_lseek(handle=%d, offset=0x%x%08x, whence=%d)\n",
-        handle, (unsigned int)(offset >> 32), (unsigned int)offset, whence);
-
-    /* Build LSEEK_REQ */
-    req->msg_type = UDPFS_MSG_LSEEK_REQ;
-    req->whence = whence;
-    req->reserved = 0;
-    req->handle = handle;
-    req->offset_lo = (int32_t)(offset & 0xFFFFFFFF);
-    req->offset_hi = (int32_t)(offset >> 32);
-
-    ret = _request(req, sizeof(udpfs_msg_lseek_req_t),
-                   reply, sizeof(udpfs_msg_lseek_reply_t));
+    if (whence == 0 || whence == 1) {
+        pos = (whence == 0 ? 0 : t->pos) + offset;
+        if (pos < 0)
+            return -EINVAL;
+        t->pos = pos;
+        return pos;
+    }
+    req.msg_type = UDPFS_MSG_LSEEK_REQ;
+    req.whence = whence;
+    req.reserved = 0;
+    req.handle = handle;
+    req.offset_lo = (int32_t)(offset & 0xFFFFFFFF);
+    req.offset_hi = (int32_t)(offset >> 32);
+    ret = _call(&req, sizeof(req), NULL, 0, NULL, 0, &reply, sizeof(reply), 1, &gh);
     if (ret < 0)
         return ret;
-
-    if (reply->msg_type != UDPFS_MSG_LSEEK_REPLY) {
-        M_DEBUG("udpfs: lseek: unexpected reply type 0x%02x\n", reply->msg_type);
+    if (gh < sizeof(reply) || reply.msg_type != UDPFS_MSG_LSEEK_REPLY)
         return -EIO;
-    }
-
-    if (reply->position_lo < 0 && reply->position_hi == -1)
-        return reply->position_lo;  /* Error code */
-
-    return ((int64_t)(uint32_t)reply->position_hi << 32) | (uint32_t)reply->position_lo;
+    if (reply.position_lo < 0 && reply.position_hi == -1)
+        return reply.position_lo;
+    pos = ((int64_t)(uint32_t)reply.position_hi << 32) | (uint32_t)reply.position_lo;
+    t->pos = pos;
+    return pos;
 }
 
-/*
- * Read directory entry
- */
 int udpfs_core_dread(int32_t handle, iox_stat_t *stat, char *name, int name_max)
 {
-    udpfs_msg_dread_req_t *req = (udpfs_msg_dread_req_t *)g_tx_buf;
-    udpfs_msg_dread_reply_t *reply = (udpfs_msg_dread_reply_t *)g_rx_buf;
-    int ret;
+    udpfs_msg_dread_req_t req;
+    udpfs_msg_dread_reply_t reply;
+    uint32_t gh;
+    int ret, n;
 
     if (!udprdma_is_connected(g_socket))
         return -EIO;
-
-    if (handle < 0)
+    if (!_handle_ok(handle))
         return -EBADF;
-
-    M_DEBUG("udpfs_core_dread(handle=%d)\n", handle);
-
-    req->msg_type = UDPFS_MSG_DREAD_REQ;
-    req->reserved[0] = 0;
-    req->reserved[1] = 0;
-    req->reserved[2] = 0;
-    req->handle = handle;
-
-    ret = _request(req, sizeof(udpfs_msg_dread_req_t),
-                   reply, sizeof(g_rx_buf));
+    req.msg_type = UDPFS_MSG_DREAD_REQ;
+    req.reserved[0] = req.reserved[1] = req.reserved[2] = 0;
+    req.handle = handle;
+    /* v2: 48-byte fixed part in the app header, the name in the data. */
+    ret = _call(&req, sizeof(req), NULL, 0, g_name_buf, sizeof(g_name_buf), &reply, sizeof(reply), 1, &gh);
     if (ret < 0)
         return ret;
-
-    if (reply->msg_type != UDPFS_MSG_DREAD_REPLY) {
-        M_DEBUG("udpfs: dread: unexpected reply type 0x%02x\n", reply->msg_type);
+    if (gh < sizeof(reply) || reply.msg_type != UDPFS_MSG_DREAD_REPLY)
         return -EIO;
-    }
-
-    if (reply->result <= 0)
-        return reply->result;  /* 0 = end of dir, negative = error */
-
-    /* Populate stat */
+    if (reply.result <= 0)
+        return reply.result;
     memset(stat, 0, sizeof(iox_stat_t));
-    stat->mode = reply->mode;
-    stat->attr = reply->attr;
-    stat->size = reply->size;
-    stat->hisize = reply->hisize;
-    memcpy(stat->ctime, reply->ctime, 8);
-    memcpy(stat->atime, reply->atime, 8);
-    memcpy(stat->mtime, reply->mtime, 8);
-
-    /* Copy name */
-    if (reply->name_len > 0 && reply->name_len < name_max) {
-        memcpy(name, (char *)reply + sizeof(udpfs_msg_dread_reply_t), reply->name_len);
-        name[reply->name_len] = '\0';
+    stat->mode = reply.mode;
+    stat->attr = reply.attr;
+    stat->size = reply.size;
+    stat->hisize = reply.hisize;
+    memcpy(stat->ctime, reply.ctime, 8);
+    memcpy(stat->atime, reply.atime, 8);
+    memcpy(stat->mtime, reply.mtime, 8);
+    n = reply.name_len;
+    if (n > ret)
+        n = ret;
+    if (n > 0 && n < name_max) {
+        memcpy(name, g_name_buf, n);
+        name[n] = '\0';
     } else if (name_max > 0) {
         name[0] = '\0';
     }
-
     return 1;
 }
 
-/*
- * Get file/directory statistics
- */
 int udpfs_core_getstat(const char *path, iox_stat_t *stat)
 {
-    udpfs_msg_getstat_req_t *req = (udpfs_msg_getstat_req_t *)g_tx_buf;
-    udpfs_msg_getstat_reply_t *reply = (udpfs_msg_getstat_reply_t *)g_rx_buf;
-    uint32_t path_len, padded;
+    udpfs_msg_getstat_req_t req;
+    udpfs_msg_getstat_reply_t reply;
+    uint32_t plen, gh;
     int ret;
-
-    M_DEBUG("udpfs_core_getstat(%s)\n", path);
 
     if (!udprdma_is_connected(g_socket))
         return -EIO;
-
-    while (path[0] == '/' || path[0] == '\\')
-        path++;
-
-    path_len = strlen(path) + 1;
-    if (path_len > UDPFS_MAX_PATH)
-        return -ENAMETOOLONG;
-    padded = _padded_len(path_len);
-
-    req->msg_type = UDPFS_MSG_GETSTAT_REQ;
-    req->reserved[0] = 0;
-    req->reserved[1] = 0;
-    req->reserved[2] = 0;
-    memcpy(g_tx_buf + sizeof(udpfs_msg_getstat_req_t), path, path_len);
-    memset(g_tx_buf + sizeof(udpfs_msg_getstat_req_t) + path_len, 0, padded - path_len);
-
-    ret = _request(req, sizeof(udpfs_msg_getstat_req_t) + padded,
-                   reply, sizeof(udpfs_msg_getstat_reply_t));
+    if ((ret = _path_data(path, &plen)) < 0)
+        return ret;
+    req.msg_type = UDPFS_MSG_GETSTAT_REQ;
+    req.reserved[0] = req.reserved[1] = req.reserved[2] = 0;
+    ret = _call(&req, sizeof(req), g_path_buf, plen, NULL, 0, &reply, sizeof(reply), 0, &gh);
     if (ret < 0)
         return ret;
-
-    if (reply->msg_type != UDPFS_MSG_GETSTAT_REPLY) {
-        M_DEBUG("udpfs: getstat: unexpected reply type 0x%02x\n", reply->msg_type);
+    if (gh < sizeof(reply) || reply.msg_type != UDPFS_MSG_GETSTAT_REPLY)
         return -EIO;
-    }
-
-    if (reply->result < 0)
-        return reply->result;
-
+    if (reply.result < 0)
+        return reply.result;
     memset(stat, 0, sizeof(iox_stat_t));
-    stat->mode = reply->mode;
-    stat->attr = reply->attr;
-    stat->size = reply->size;
-    stat->hisize = reply->hisize;
-    memcpy(stat->ctime, reply->ctime, 8);
-    memcpy(stat->atime, reply->atime, 8);
-    memcpy(stat->mtime, reply->mtime, 8);
-
+    stat->mode = reply.mode;
+    stat->attr = reply.attr;
+    stat->size = reply.size;
+    stat->hisize = reply.hisize;
+    memcpy(stat->ctime, reply.ctime, 8);
+    memcpy(stat->atime, reply.atime, 8);
+    memcpy(stat->mtime, reply.mtime, 8);
     return 0;
 }
 
-/*
- * Create directory
- */
 int udpfs_core_mkdir(const char *path, int mode)
 {
-    M_DEBUG("udpfs_core_mkdir(%s, 0x%x)\n", path, mode);
     return _path_op(UDPFS_MSG_MKDIR_REQ, path, mode);
 }
 
-/*
- * Remove file
- */
 int udpfs_core_remove(const char *path)
 {
-    M_DEBUG("udpfs_core_remove(%s)\n", path);
     return _path_op(UDPFS_MSG_REMOVE_REQ, path, 0);
 }
 
-/*
- * Remove directory
- */
 int udpfs_core_rmdir(const char *path)
 {
-    M_DEBUG("udpfs_core_rmdir(%s)\n", path);
     return _path_op(UDPFS_MSG_RMDIR_REQ, path, 0);
 }
 
@@ -639,143 +455,128 @@ int udpfs_core_rmdir(const char *path)
  */
 #if defined(FEATURE_UDPFS_BD) || defined(FEATURE_UDPFS_FHI)
 
-/*
- * Block read with retry and chunking.
- * Splits large reads into UDPFS_MAX_SECTOR_READ chunks.
- * Returns sector count on success, negative on error.
- */
+/* BREAD in UDPFS_MAX_SECTOR_READ chunks, up to UDPRDMA_MAX_POSTED in flight
+ * (non-mutating, R13 allows pipelining). Returns count or negative errno. */
 int udpfs_core_bread(int32_t handle, uint64_t sector, void *buffer, uint32_t count, uint32_t sector_size)
 {
-    uint32_t sectors_left = count;
-
-    M_DEBUG("udpfs_core_bread(handle=%d, sector=%u, count=%u)\n",
-        handle, (unsigned int)sector, count);
+    struct
+    {
+        uint32_t id, n;
+        udpfs_msg_result_reply_t res;
+    } q[UDPRDMA_MAX_POSTED];
+    uint32_t issued = 0, done = 0, head = 0, nq = 0;
+    int err = 0;
 
     if (!udprdma_is_connected(g_socket))
         return -EIO;
-
-    if (handle < 0)
+    if (!_handle_ok(handle))
         return -EBADF;
 
-    while (sectors_left > 0) {
-        udpfs_msg_bread_req_t req;
-        uint16_t chunk = sectors_left > UDPFS_MAX_SECTOR_READ ?
-            UDPFS_MAX_SECTOR_READ : (uint16_t)sectors_left;
-        int ret;
-
-        req.msg_type = UDPFS_MSG_BREAD_REQ;
-        req.reserved = 0;
-        req.sector_count = chunk;
-        req.handle = handle;
-        req.sector_nr_lo = (uint32_t)(sector & 0xFFFFFFFF);
-        req.sector_nr_hi = (uint32_t)(sector >> 32);
-
-        ret = _recv_with_result(g_socket, &req, sizeof(req), buffer, chunk * sector_size, 30000);
-
-        if (ret < 0) {
-            M_DEBUG("udpfs: bread failed\n");
-            return -EIO;
+    while (done < count) {
+        while (!err && nq < UDPRDMA_MAX_POSTED && issued < count) {
+            udpfs_msg_bread_req_t req;
+            uint32_t k = (head + nq) % UDPRDMA_MAX_POSTED;
+            uint32_t n = count - issued > UDPFS_MAX_SECTOR_READ ? UDPFS_MAX_SECTOR_READ : count - issued;
+            uint64_t sec = sector + issued;
+            req.msg_type = UDPFS_MSG_BREAD_REQ;
+            req.reserved = 0;
+            req.sector_count = (uint16_t)n;
+            req.handle = handle;
+            req.sector_nr_lo = (uint32_t)(sec & 0xFFFFFFFF);
+            req.sector_nr_hi = (uint32_t)(sec >> 32);
+            q[k].n = n;
+            /* post the reply buffer, then send (spec order) */
+            if (udprdma_post_recv(g_socket, &q[k].id, (uint8_t *)buffer + issued * sector_size,
+                                  n * sector_size, &q[k].res, sizeof(q[k].res)) != UDPRDMA_OK) {
+                err = -EIO;
+                break;
+            }
+            if (udprdma_send_msg(g_socket, q[k].id, &req, sizeof(req), NULL, 0, 0) != UDPRDMA_OK) {
+                udprdma_cancel_recv(g_socket, q[k].id);
+                err = -EIO;
+                break;
+            }
+            issued += n;
+            nq++;
         }
-
-        sectors_left -= chunk;
-        sector += chunk;
-        buffer = (uint8_t *)buffer + chunk * sector_size;
+        if (nq == 0)
+            break;
+        {
+            uint32_t gh = 0;
+            int r = udprdma_wait_recv(g_socket, q[head].id, 0, &gh);
+            if (r < 0 || gh < 8 || q[head].res.msg_type != UDPFS_MSG_RESULT_REPLY || q[head].res.result < 0) {
+                M_DEBUG("udpfs: bread failed: %d\n", r);
+                if (!err)
+                    err = -EIO;
+            }
+            done += q[head].n;
+            head = (head + 1) % UDPRDMA_MAX_POSTED;
+            nq--;
+        }
+        if (err && nq == 0)
+            break;
     }
-
-    return count;
+    return err ? err : (int)count;
 }
 
-/*
- * Full block write: send BWRITE_REQ + write data chunks + wait WRITE_DONE.
- * Returns sector count on success, negative on error.
- */
+/* BWRITE in <= 64 KiB messages (WRITE_DONE replies). */
 int udpfs_core_bwrite(int32_t handle, uint64_t sector, const void *buffer, uint32_t count, uint32_t sector_size)
 {
-    udpfs_msg_bwrite_req_t req;
-    uint32_t total_size = count * sector_size;
-    int ret;
-
-    M_DEBUG("udpfs_core_bwrite(handle=%d, sector=%u, count=%u)\n",
-        handle, (unsigned int)sector, count);
+    uint32_t per = MAX_WRITE_MSG / sector_size, done = 0;
 
     if (!udprdma_is_connected(g_socket))
         return -EIO;
-
-    if (handle < 0)
+    if (!_handle_ok(handle))
         return -EBADF;
-
-    /* Build BWRITE_REQ */
-    req.msg_type = UDPFS_MSG_BWRITE_REQ;
-    req.reserved = 0;
-    req.sector_count = (uint16_t)count;
-    req.handle = handle;
-    req.sector_nr_lo = (uint32_t)(sector & 0xFFFFFFFF);
-    req.sector_nr_hi = (uint32_t)(sector >> 32);
-
-    /* Use shared write helper */
-    ret = _write_with_combined_header(g_socket, &req, sizeof(req), buffer, total_size);
-    if (ret < 0)
-        return ret;
-
+    if (per == 0)
+        per = 1;
+    while (done < count) {
+        udpfs_msg_bwrite_req_t req;
+        udpfs_msg_write_done_t res;
+        uint32_t n = count - done > per ? per : count - done, gh;
+        uint64_t sec = sector + done;
+        int r;
+        req.msg_type = UDPFS_MSG_BWRITE_REQ;
+        req.reserved = 0;
+        req.sector_count = (uint16_t)n;
+        req.handle = handle;
+        req.sector_nr_lo = (uint32_t)(sec & 0xFFFFFFFF);
+        req.sector_nr_hi = (uint32_t)(sec >> 32);
+        r = _call(&req, sizeof(req), (const uint8_t *)buffer + done * sector_size, n * sector_size,
+                  NULL, 0, &res, sizeof(res), 1, &gh);
+        if (r < 0 || gh < sizeof(res) || res.msg_type != UDPFS_MSG_WRITE_DONE || res.result < 0) {
+            M_DEBUG("udpfs: bwrite failed: %d\n", r);
+            return -EIO;
+        }
+        done += n;
+    }
     return count;
 }
 
-/*
- * Query block device capacity via GETSTAT
- * Sectors are fixed at 512 bytes.
- * Returns sector count on success, negative on error.
- */
+/* Capacity via GETSTAT with an empty path (512-byte sectors). */
 int udpfs_core_get_sector_count(int32_t handle)
 {
-    udpfs_msg_getstat_req_t req __attribute__((aligned(4)));
-    udpfs_msg_getstat_reply_t reply __attribute__((aligned(4)));
+    udpfs_msg_getstat_req_t req;
+    udpfs_msg_getstat_reply_t reply;
+    uint64_t total;
+    uint32_t gh;
     int ret;
-
-    M_DEBUG("udpfs_core_get_sector_count(handle=%d)\n", handle);
 
     if (!udprdma_is_connected(g_socket))
         return -EIO;
-
-    if (handle < 0)
+    if (!_handle_ok(handle))
         return -EBADF;
-
-    /* For block device, query via empty path GETSTAT */
     req.msg_type = UDPFS_MSG_GETSTAT_REQ;
-    req.reserved[0] = 0;
-    req.reserved[1] = 0;
-    req.reserved[2] = 0;
-
-    udprdma_set_rx_buffer(g_socket, &reply, sizeof(reply));
-
-    ret = udprdma_send(g_socket, &req, sizeof(req));
-    if (ret != UDPRDMA_OK) {
-        M_DEBUG("udpfs: sector_count send failed: %d\n", ret);
+    req.reserved[0] = req.reserved[1] = req.reserved[2] = 0;
+    ret = _call(&req, sizeof(req), NULL, 0, NULL, 0, &reply, sizeof(reply), 0, &gh);
+    if (ret < 0)
+        return ret;
+    if (gh < sizeof(reply) || reply.msg_type != UDPFS_MSG_GETSTAT_REPLY)
         return -EIO;
-    }
-
-    ret = udprdma_recv(g_socket, &reply, sizeof(reply), 5000);
-    if (ret < 0) {
-        M_DEBUG("udpfs: sector_count recv failed: %d\n", ret);
-        return -EIO;
-    }
-
-    if (reply.msg_type != UDPFS_MSG_GETSTAT_REPLY) {
-        M_DEBUG("udpfs: unexpected reply type 0x%02x\n", reply.msg_type);
-        return -EIO;
-    }
-
-    if (reply.result < 0) {
-        M_DEBUG("udpfs: getstat error: %d\n", reply.result);
+    if (reply.result < 0)
         return reply.result;
-    }
-
-    /* Sector count = total bytes / 512 */
-    uint64_t total_bytes = (uint64_t)reply.size | ((uint64_t)reply.hisize << 32);
-    uint32_t sector_count = (uint32_t)(total_bytes >> 9);  /* Divide by 512 */
-
-    M_DEBUG("udpfs: block device: %u bytes, %u sectors\n", (unsigned int)total_bytes, sector_count);
-
-    return sector_count;
+    total = (uint64_t)reply.size | ((uint64_t)reply.hisize << 32);
+    return (int)(uint32_t)(total >> 9);
 }
 
 #endif /* FEATURE_UDPFS_BD || FEATURE_UDPFS_FHI */

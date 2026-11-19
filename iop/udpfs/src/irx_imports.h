@@ -5,6 +5,7 @@
 
 /* Please keep these in alphabetical order!  */
 #include <bdm.h>
+#include <intrman.h>
 #include <ioman.h>
 #include <loadcore.h>
 #include <mstack.h>

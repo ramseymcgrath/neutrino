@@ -25,5 +25,7 @@ void rto_init(rto_t *r);
 void rto_sample(rto_t *r, uint32_t rtt_us);
 uint32_t rto_get_us(const rto_t *r);
 void rto_backoff(rto_t *r);
+/* Drop the backoff (as after a HELLO reset), keeping SRTT/RTTVAR. */
+void rto_clear_backoff(rto_t *r);
 
 #endif

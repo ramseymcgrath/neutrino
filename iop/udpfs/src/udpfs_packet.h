@@ -111,6 +111,17 @@ typedef struct {
 
 /* Read response: RESULT_REPLY (bytes_read) followed by raw data via UDPRDMA */
 
+/* v2 offset read/write request (20 bytes): READ_REQ/WRITE_REQ + u64 offset.
+ * Offset READ is not mutating and never moves the server file position. */
+typedef struct {
+    uint8_t  msg_type;     /* UDPFS_MSG_READ_REQ / UDPFS_MSG_WRITE_REQ */
+    uint8_t  reserved[3];
+    int32_t  handle;
+    uint32_t size;         /* WRITE: must equal the message data length */
+    uint32_t offset_lo;
+    uint32_t offset_hi;
+} __attribute__((packed, aligned(4))) udpfs_msg_rw_req_v2_t;
+
 /* Write request (12 bytes) */
 typedef struct {
     uint8_t  msg_type;     /* UDPFS_MSG_WRITE_REQ */

@@ -95,6 +95,23 @@ static void test_rto_backoff_cap(void)
     CHECK_EQ(rto_get_us(&r), RTO_MIN_US);
 }
 
+static void test_rto_clear_backoff(void)
+{
+    rto_t r;
+    rto_init(&r);
+    rto_backoff(&r);
+    rto_clear_backoff(&r);
+    CHECK_EQ(rto_get_us(&r), RTO_INITIAL_US);
+    rto_sample(&r, 100000); /* srtt 100 ms, rttvar 50 ms -> 300 ms */
+    CHECK_EQ(rto_get_us(&r), 300000);
+    rto_backoff(&r);
+    rto_backoff(&r);
+    CHECK_EQ(rto_get_us(&r), 1200000);
+    rto_clear_backoff(&r);
+    CHECK_EQ(rto_get_us(&r), 300000);
+    CHECK_EQ(r.srtt_us, 100000);
+}
+
 int main(void)
 {
     RUN(test_rto_initial);
@@ -102,5 +119,6 @@ int main(void)
     RUN(test_rto_second_sample);
     RUN(test_rto_clamps);
     RUN(test_rto_backoff_cap);
+    RUN(test_rto_clear_backoff);
     return DONE("test_rto");
 }

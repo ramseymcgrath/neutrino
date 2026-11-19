@@ -45,3 +45,8 @@ void rto_backoff(rto_t *r)
 {
     r->rto_us = clamp(r->rto_us << 1);
 }
+
+void rto_clear_backoff(rto_t *r)
+{
+    r->rto_us = r->have_sample ? clamp(r->srtt_us + 4 * r->rttvar_us) : RTO_INITIAL_US;
+}

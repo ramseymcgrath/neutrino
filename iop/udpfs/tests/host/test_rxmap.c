@@ -241,6 +241,7 @@ static void test_rxmap_model(void)
                 ooo--;
             }
         }
+        CHECK_EQ(rxmap_check(&m, s), want); /* non-mutating classifier */
         r = rxmap_mark(&m, s);
         CHECK_EQ(r, want);
         if (r != want)

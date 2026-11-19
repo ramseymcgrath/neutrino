@@ -2,151 +2,93 @@
 #define UDPRDMA_H
 
 /*
- * UDPRDMA - Reliable RDMA over UDP for PS2
+ * UDPRDMA v2 client transport for the IOP (docs/specs/udprdma-v2-wire.md).
  *
- * Public API for reliable data transfer over UDP.
- * Provides service discovery and Go-Back-N ARQ reliability.
+ * Thin glue around the pure-C core in v2/conn.c: a network thread
+ * (priority 6, R2), event flags, an alarm for timers, the smap RX hook and
+ * ministack TX. One socket per module.
+ *
+ * Requests: post the reply buffers (udprdma_post_recv, which allocates the
+ * request id), then send the request (udprdma_send_msg), then wait
+ * (udprdma_wait_recv) or cancel (udprdma_cancel_recv). udprdma_call does
+ * all three and serializes mutating requests (R13). Reads may pipeline: up
+ * to UDPRDMA_MAX_POSTED requests outstanding.
  */
 
 #include <stdint.h>
 #include "udprdma_packet.h"
 
-
 /* Error codes */
 #define UDPRDMA_OK            0
-#define UDPRDMA_ERR_TIMEOUT  -1  /* Operation timed out */
-#define UDPRDMA_ERR_NACK     -2  /* Too many retransmits */
-#define UDPRDMA_ERR_NOSOCKET -3  /* No socket available */
-#define UDPRDMA_ERR_INVAL    -4  /* Invalid argument */
-#define UDPRDMA_ERR_NOTCONN  -5  /* Not connected */
-#define UDPRDMA_ERR_NOBUF    -6  /* No buffer available */
+#define UDPRDMA_ERR_TIMEOUT  -1 /* wait timed out (request still posted) */
+#define UDPRDMA_ERR_SESSION  -2 /* server lost the session: handles are gone */
+#define UDPRDMA_ERR_NOSOCKET -3
+#define UDPRDMA_ERR_INVAL    -4
+#define UDPRDMA_ERR_NOTCONN  -5
+#define UDPRDMA_ERR_NOBUF    -6 /* too many requests posted */
+#define UDPRDMA_ERR_SHORT    -7 /* reply larger than the posted buffer */
+#define UDPRDMA_ERR_BUSY     -8 /* R13 violation (use udprdma_call) */
 
-/* Opaque socket handle */
+#define UDPRDMA_MAX_POSTED 4
+
+/* udprdma_send_msg / udprdma_call flags */
+#define UDPRDMA_F_MUTATING 1
+
 typedef struct udprdma_socket udprdma_socket_t;
 
+/* Bind local UDP port (0 = UDPFS_PORT) and start the network thread. */
+udprdma_socket_t *udprdma_create(uint16_t port);
+void udprdma_destroy(udprdma_socket_t *s);
 
-/**
- * Create UDPRDMA socket
- *
- * @param port       UDP port to bind (0 for default UDPFS_PORT)
- * @param service_id Service identifier for discovery
- * @return Socket handle, or NULL on error
+/*
+ * Draw the session id, probe the payload (1408/1280/1152, or only
+ * max_payload_hint if non-zero) with HELLOs to broadcast:62976 and block
+ * until the server answers or timeout_ms passes.
  */
-udprdma_socket_t *udprdma_create(uint16_t port, uint16_t service_id);
+int udprdma_connect(udprdma_socket_t *s, uint16_t max_payload_hint, uint32_t timeout_ms);
+int udprdma_is_connected(udprdma_socket_t *s);
+uint32_t udprdma_get_peer_ip(udprdma_socket_t *s);
+uint16_t udprdma_get_payload(udprdma_socket_t *s);
+/* Bumped every time the server reports the session lost (R14b): handles
+ * from an older value are invalid. */
+uint32_t udprdma_session_gen(udprdma_socket_t *s);
 
-/**
- * Destroy UDPRDMA socket
- *
- * @param socket Socket handle
+/*
+ * Post the reply buffers of a new request: data to buf (size bytes,
+ * 4-byte aligned for DMA; an unaligned buffer is bounced), the reply's app
+ * header to app_hdr. Allocates *request_id. Must precede udprdma_send_msg.
  */
-void udprdma_destroy(udprdma_socket_t *socket);
+int udprdma_post_recv(udprdma_socket_t *s, uint32_t *request_id, void *buf, uint32_t size,
+                      void *app_hdr, uint32_t app_hdr_size);
 
-/**
- * Discover peer (client mode)
- *
- * Broadcasts DISCOVERY messages and waits for INFORM response.
- * Blocks until peer is found or timeout.
- *
- * @param socket     Socket handle
- * @param timeout_ms Timeout in milliseconds (0 for default 2000ms)
- * @return UDPRDMA_OK on success, error code on failure
+/*
+ * Queue the request message: app_hdr (<= 60 bytes, multiple of 4; copied)
+ * and data (not copied: keep it until udprdma_wait_recv returns). Does not
+ * block. UDPRDMA_ERR_BUSY if UDPRDMA_F_MUTATING while another mutating
+ * request is outstanding.
  */
-int udprdma_discover(udprdma_socket_t *socket, uint32_t timeout_ms);
+int udprdma_send_msg(udprdma_socket_t *s, uint32_t request_id, const void *app_hdr,
+                     uint32_t app_hdr_size, const void *data, uint32_t data_size, uint32_t flags);
 
-/**
- * Send INFORM message (server mode)
- *
- * Announces service availability. Call this periodically or
- * after receiving a DISCOVERY message.
- *
- * @param socket Socket handle
+/*
+ * Wait for the reply: returns its data length (>= 0) and *app_hdr_len, or
+ * an error. timeout_ms 0 waits forever (the transport resumes stalls by
+ * itself and fails requests only on session loss). On UDPRDMA_ERR_TIMEOUT
+ * the request stays posted: wait again or cancel it.
  */
-void udprdma_inform(udprdma_socket_t *socket);
+int udprdma_wait_recv(udprdma_socket_t *s, uint32_t request_id, uint32_t timeout_ms,
+                      uint32_t *app_hdr_len);
 
-/**
- * Send data reliably
- *
- * Sends data and waits for ACK. Retransmits on NACK or timeout.
- * Blocks until acknowledged or max retries exceeded.
- *
- * @param socket Socket handle
- * @param data   Data to send (must be 4-byte aligned)
- * @param size   Size in bytes (will be rounded up to 4-byte boundary)
- * @return UDPRDMA_OK on success, error code on failure
- */
-int udprdma_send(udprdma_socket_t *socket, const void *data, uint32_t size);
+/* Abandon a request. When it returns, nothing writes into its buffers any
+ * more and its data is no longer read. */
+int udprdma_cancel_recv(udprdma_socket_t *s, uint32_t request_id);
 
-/**
- * Send data reliably with scatter-gather (zero-copy)
- *
- * Packs app_hdr into the packet header and sends data directly from
- * the caller's buffer via DMA. Avoids memcpy for large payloads.
- *
- * @param socket       Socket handle
- * @param app_hdr      App-level header (max UDPRDMA_MAX_APP_HDR bytes, must be 4-byte aligned size)
- * @param app_hdr_size Size of app_hdr in bytes (must be multiple of 4)
- * @param data         Data to send directly via DMA (must be 4-byte aligned)
- * @param data_size    Size of data in bytes
- * @return UDPRDMA_OK on success, error code on failure
- */
-int udprdma_send_ll(udprdma_socket_t *socket,
-                    const void *app_hdr, uint32_t app_hdr_size,
-                    const void *data, uint32_t data_size);
+/* post + send + wait (forever); mutating requests are serialized (R13). */
+int udprdma_call(udprdma_socket_t *s, const void *app_hdr, uint32_t app_hdr_size,
+                 const void *data, uint32_t data_size, void *rbuf, uint32_t rbuf_size,
+                 void *reply_hdr, uint32_t reply_hdr_size, uint32_t flags, uint32_t *reply_hdr_len);
 
-/**
- * Receive data
- *
- * Waits for incoming data packet. Automatically sends ACK.
- * Blocks until data arrives or timeout.
- *
- * @param socket     Socket handle
- * @param buffer     Buffer to receive data (must be 4-byte aligned)
- * @param size       Buffer size in bytes
- * @param timeout_ms Timeout in milliseconds (0 for default 500ms)
- * @return Number of bytes received, or negative error code
- */
-int udprdma_recv(udprdma_socket_t *socket, void *buffer, uint32_t size, uint32_t timeout_ms);
-
-/**
- * Check if connected to peer
- *
- * @param socket Socket handle
- * @return 1 if connected, 0 if not
- */
-int udprdma_is_connected(udprdma_socket_t *socket);
-
-/**
- * Get peer IP address
- *
- * @param socket Socket handle
- * @return Peer IP address, or 0 if not connected
- */
-uint32_t udprdma_get_peer_ip(udprdma_socket_t *socket);
-
-/**
- * Set receive buffer
- *
- * Sets the buffer used for receiving data via DMA.
- * Must be called before udprdma_recv() if using DMA.
- *
- * @param socket Socket handle
- * @param buffer Buffer for receiving data (must be 4-byte aligned)
- * @param size   Buffer size in bytes
- */
-void udprdma_set_rx_buffer(udprdma_socket_t *socket, void *buffer, uint32_t size);
-
-/**
- * Set receive app header buffer
- *
- * When set, the IST extracts the app header (hdr_word_count*4 bytes) via PIO
- * into this buffer, while data goes to the rx_buffer via DMA.
- * Reset automatically after udprdma_recv() completes.
- *
- * @param socket   Socket handle
- * @param hdr_buf  Buffer for app header (must be 4-byte aligned), or NULL to disable
- * @param hdr_size Expected header size in bytes (must be multiple of 4)
- */
-void udprdma_set_rx_app_header(udprdma_socket_t *socket, void *hdr_buf, uint32_t hdr_size);
-
+/* 5 s statistics tick, called on the network thread (Task 12: NSTAT). */
+void udprdma_stats_tick(udprdma_socket_t *s);
 
 #endif /* UDPRDMA_H */

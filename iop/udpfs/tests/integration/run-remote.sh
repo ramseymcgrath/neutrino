@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# From the Mac: sync, then run run.sh on the build server in a golang
+# container (its own network namespace: loopback ports never touch the
+# deployed udpfsd containers). Usage: run-remote.sh [v2harness|v2harness-asan]
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../../.." && pwd)"
+HOST="${PS2_HOST:-ramsey@192.168.3.252}"
+bash "$ROOT/scripts/sync.sh"
+ssh "$HOST" "mkdir -p ~/ps2-netplay/.gocache && docker run --rm --user \$(id -u):\$(id -g) -e HOME=/tmp \
+  -e GOPATH=/cache/go -e GOCACHE=/cache/build -e ASAN_OPTIONS=verify_asan_link_order=0 -e EXTRA=${EXTRA:-0} -e ONLY=${ONLY:-} \
+  -v ~/ps2-netplay:/w -v ~/ps2-netplay/.gocache:/cache golang:1.26 \
+  bash /w/neutrino/iop/udpfs/tests/integration/run.sh /w/udpfsd ${1:-v2harness}"

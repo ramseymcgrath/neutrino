@@ -32,6 +32,18 @@ void rxmap_init(rxmap_t *m, uint16_t first_seq, uint16_t npkts_max)
     m->received = 0;
 }
 
+int rxmap_check(const rxmap_t *m, uint16_t seq)
+{
+    uint16_t d;
+    seq &= SEQ_MASK;
+    d = (uint16_t)((seq - m->cum) & SEQ_MASK);
+    if (d == 0 || d >= 2048)
+        return 0;
+    if (d > m->npkts)
+        return -1;
+    return bit_get(m, seq) ? 0 : 1;
+}
+
 int rxmap_mark(rxmap_t *m, uint16_t seq)
 {
     uint16_t d, n;
