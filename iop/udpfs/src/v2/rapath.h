@@ -35,6 +35,7 @@
 #define RP_EIO       (-1004) /* bad reply / transport error */
 #define RP_ENOBUF    (-1005) /* ops.post: no request slot within wait_ms */
 #define RP_WAIT_FOREVER 0xFFFFFFFFu /* ops.post wait_ms: until a slot frees */
+#define RP_FILL_SLICE_MS 50u        /* longest single ops.fill_wait */
 
 typedef struct
 {
@@ -58,8 +59,9 @@ typedef struct
     int (*bwrite)(void *ctx, int32_t handle, uint32_t sector, const void *buf, uint32_t count);
     /* Fill-completed signal. fill_signal: called with the lock held right
      * after *gen was incremented. fill_wait: returns 0 once *gen != seen,
-     * RP_ETIMEDOUT after timeout_ms (> 0); must check *gen after arming
-     * its wake-up so a signal between the check and the sleep is kept. */
+     * RP_ETIMEDOUT after timeout_ms (> 0, at most RP_FILL_SLICE_MS); must
+     * check *gen after arming its wake-up. A wake missed with several
+     * waiters costs at most one slice (the caller re-checks). */
     void (*fill_signal)(void *ctx);
     int (*fill_wait)(void *ctx, const volatile uint32_t *gen, uint32_t seen, uint32_t timeout_ms);
     /* Optional: file size of server handle fid in 2048-byte sectors

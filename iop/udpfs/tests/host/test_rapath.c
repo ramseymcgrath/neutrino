@@ -200,7 +200,13 @@ static void f_mark(void *ctx, const void *buf, uint32_t len, int armed)
     CHECK(0); /* disarm without arm */
 }
 
-static uint32_t signals;
+static uint32_t signals, kicks, fill_wait_max_ms, miss_wakes;
+static void f_kick(void *ctx)
+{
+    (void)ctx;
+    kicks++;
+}
+
 static void f_signal(void *ctx)
 {
     (void)ctx;
@@ -212,8 +218,18 @@ static int f_fill_wait(void *ctx, const volatile uint32_t *gen, uint32_t seen, u
 {
     (void)ctx;
     CHECK(timeout_ms > 0);
+    if (timeout_ms > fill_wait_max_ms)
+        fill_wait_max_ms = timeout_ms;
     if (*gen != seen)
         return 0;
+    if (miss_wakes) {
+        /* Model the multi-waiter lost wake: the completion happens but
+         * this waiter sleeps through its whole slice. */
+        miss_wakes--;
+        worker_once();
+        fake_now += timeout_ms;
+        return *gen != seen ? 0 : RP_ETIMEDOUT;
+    }
     if (blackhole || !rp.nfill) {
         fake_now += timeout_ms;
         return RP_ETIMEDOUT;
@@ -242,7 +258,7 @@ static const rp_ops_t OPS = {.post = f_post,
                              .file_sect = f_file_sect,
                              .lock = f_nop,
                              .unlock = f_nop,
-                             .kick = f_nop,
+                             .kick = f_kick,
                              .idle = f_nop,
                              .now_ms = f_now,
                              .fill_mark = f_mark};
@@ -266,6 +282,7 @@ static void setup(uint32_t ring_bytes, uint32_t pf_max)
     blackhole = 0;
     fake_now = 1000;
     slot_limit = MAXREQ;
+    kicks = fill_wait_max_ms = miss_wakes = 0;
     demand_waits_on_fill = 0;
     file_sect_known = 0;
     in_worker = 0;
@@ -482,6 +499,41 @@ static void test_rlim(void)
     CHECK_EQ(bad_copies, 0);
 }
 
+/* Fix round 2: fill waits are short slices (a missed wake costs at most
+ * one slice), and the worker is kicked when demand stops holding prefetch
+ * back (slot wait over, write done). */
+static void test_fill_slice_and_kicks(void)
+{
+    static uint8_t w[8 * 512];
+    uint32_t s, k0, t0;
+    setup(sizeof(ring), 7);
+    miss_wakes = 1000000; /* every waiter misses its wake */
+    t0 = fake_now;
+    for (s = 0; s < 1024; s += 32)
+        CHECK(read_check(s, 32));
+    CHECK(fill_wait_max_ms > 0);
+    CHECK(fill_wait_max_ms <= RP_FILL_SLICE_MS);
+    /* each pending wait stalled one slice at most, not a 10 s read slice */
+    CHECK(fake_now - t0 <= (rp.st.pending_waits + 1) * RP_FILL_SLICE_MS + 4096);
+    miss_wakes = 0;
+    drain();
+    k0 = kicks;
+    memset(w, 0x33, sizeof(w));
+    CHECK_EQ(rp_write(&rp, HANDLE, 64, w, 8), 8);
+    CHECK_EQ(kicks, k0 + 1); /* write done: prefetch may resume */
+    CHECK_EQ(rp.slot_waiters, 0);
+    slot_limit = 2;
+    for (s = 2048; s < 2048 + 256; s += 32)
+        CHECK(read_check(s, 32));
+    k0 = kicks;
+    CHECK(read_check(6000, 300)); /* waits for slots */
+    CHECK(rp.st.direct_slot_waits > 0);
+    CHECK(kicks > k0);
+    CHECK_EQ(rp.slot_waiters, 0);
+    slot_limit = MAXREQ;
+    drain();
+}
+
 int main(void)
 {
     RUN(test_sequential);
@@ -489,6 +541,7 @@ int main(void)
     RUN(test_worker_gone_makes_progress);
     RUN(test_slot_pressure);
     RUN(test_file_clip);
+    RUN(test_fill_slice_and_kicks);
     RUN(test_write_invalidates);
     RUN(test_direct_paths);
     RUN(test_rlim);

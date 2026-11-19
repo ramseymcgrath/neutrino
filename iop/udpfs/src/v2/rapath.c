@@ -216,7 +216,7 @@ static int wait_rlim(rp_t *rp, uint32_t id, uint32_t t0, uint32_t *rhl)
  * limit: 0, RP_ETIMEDOUT (limit reached), or another error. */
 static int post_rlim(rp_t *rp, void *buf, uint32_t cap, void *rhdr, uint32_t rhcap, uint32_t *id, uint32_t t0)
 {
-    int r = rp->ops.post(rp->ops.ctx, buf, cap, rhdr, rhcap, id, 0);
+    int kick, r = rp->ops.post(rp->ops.ctx, buf, cap, rhdr, rhcap, id, 0);
     if (r != RP_ENOBUF)
         return r;
     rp->ops.lock(rp->ops.ctx);
@@ -235,7 +235,10 @@ static int post_rlim(rp_t *rp, void *buf, uint32_t cap, void *rhdr, uint32_t rhc
     }
     rp->ops.lock(rp->ops.ctx);
     rp->slot_waiters--;
+    kick = rp->slot_waiters == 0;
     rp->ops.unlock(rp->ops.ctx);
+    if (kick)
+        rp->ops.kick(rp->ops.ctx); /* prefetch may top up again */
     return r;
 }
 
@@ -248,7 +251,9 @@ static int wait_fill(rp_t *rp, uint32_t t0)
     if (left == 0)
         return RP_ETIMEDOUT;
     rp->ops.unlock(rp->ops.ctx);
-    rp->ops.fill_wait(rp->ops.ctx, &rp->fill_gen, seen, slice_of(left));
+    /* Short slices: a waiter can miss a wake with several waiters (see
+     * udpfs_fhi.c o_fill_wait), so it re-checks at least every slice. */
+    rp->ops.fill_wait(rp->ops.ctx, &rp->fill_gen, seen, left < RP_FILL_SLICE_MS ? left : RP_FILL_SLICE_MS);
     rp->ops.lock(rp->ops.ctx);
     return 0;
 }
@@ -382,7 +387,7 @@ out:
 int rp_write(rp_t *rp, int32_t handle, uint32_t sector, const void *buf, uint32_t count)
 {
     uint32_t lo = sector >> 2, hi = (sector + count + 3) >> 2;
-    int r;
+    int r, kick;
     rp->ops.lock(rp->ops.ctx);
     ra_invalidate(&rp->ra, (uint32_t)handle, lo, hi - lo); /* issue */
     rp->slot_waiters++; /* no new prefetches while the write may need a slot */
@@ -391,8 +396,11 @@ int rp_write(rp_t *rp, int32_t handle, uint32_t sector, const void *buf, uint32_
     rp->ops.lock(rp->ops.ctx);
     ra_invalidate(&rp->ra, (uint32_t)handle, lo, hi - lo); /* reply (required, ra.h) */
     rp->slot_waiters--;
+    kick = rp->slot_waiters == 0;
     rp->st.writes++;
     rp->ops.unlock(rp->ops.ctx);
+    if (kick)
+        rp->ops.kick(rp->ops.ctx); /* prefetch may top up again */
     return r;
 }
 

@@ -104,19 +104,31 @@ static void o_fill_signal(void *ctx)
     SetEventFlag(g_fill_ef, FHI_FILL_BIT);
 }
 
-/* Clear, then check the generation: a completion after the check leaves
- * the bit set, so it is never lost (several waiters are fine: each clears
- * before checking). */
+/* Clear, then check the generation, then sleep on the bit. With one
+ * waiter a completion after the check leaves the bit set, so it is not
+ * lost. With several waiters it can be: A clears and checks, B (woken by
+ * the completion) clears the bit before A sleeps, and A sleeps on a clear
+ * bit. rapath bounds every fill_wait to RP_FILL_SLICE_MS (50 ms), so such
+ * a waiter re-checks within one slice instead of a 10 s read slice. */
 static int o_fill_wait(void *ctx, const volatile uint32_t *gen, uint32_t seen, uint32_t timeout_ms)
 {
     (void)ctx;
-    for (;;) {
-        ClearEventFlag(g_fill_ef, ~FHI_FILL_BIT);
-        if (*gen != seen)
-            return 0;
-        if (udprdma_wait_bit(g_fill_ef, FHI_FILL_BIT, timeout_ms) == UDPRDMA_ERR_TIMEOUT)
-            return *gen != seen ? 0 : RP_ETIMEDOUT;
-    }
+    ClearEventFlag(g_fill_ef, ~FHI_FILL_BIT);
+    if (*gen != seen)
+        return 0;
+    udprdma_wait_bit(g_fill_ef, FHI_FILL_BIT, timeout_ms);
+    return *gen != seen ? 0 : RP_ETIMEDOUT;
+}
+
+static void delete_sync(void)
+{
+    if (g_sema >= 0)
+        DeleteSema(g_sema);
+    if (g_kick >= 0)
+        DeleteSema(g_kick);
+    if (g_fill_ef >= 0)
+        DeleteEventFlag(g_fill_ef);
+    g_sema = g_kick = g_fill_ef = -1;
 }
 
 static uint32_t o_file_sect(void *ctx, uint32_t fid)
@@ -377,14 +389,13 @@ int fhi_init(int argc, char *argv[])
     g_fill_ef = CreateEventFlag(&ef_info);
     if (g_sema < 0 || g_kick < 0 || g_fill_ef < 0) {
         M_DEBUG("udpfs_fhi: failed to create semaphores\n");
+        delete_sync(); /* whichever were created */
         return MODULE_NO_RESIDENT_END;
     }
 
     ret = udpfs_core_init();
     if (ret < 0) {
-        DeleteSema(g_sema);
-        DeleteSema(g_kick);
-        g_sema = g_kick = -1;
+        delete_sync();
         return MODULE_NO_RESIDENT_END;
     }
     g_gen = udprdma_session_gen(udpfs_core_socket());
