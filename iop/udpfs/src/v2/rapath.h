@@ -70,7 +70,7 @@ typedef struct
     uint32_t pending_hits;        /* served from the ring after waiting for a fill */
     uint32_t pending_waits;       /* waits on in-flight fills */
     uint32_t direct;              /* demand reads sent to the server */
-    uint32_t pf_issued, pf_ok, pf_fail, pf_nobuf;
+    uint32_t pf_issued, pf_ok, pf_short, pf_fail, pf_nobuf; /* short: past end of file */
     uint32_t rlim_fail, errors, writes;
     uint32_t taken_by_demand;     /* fills completed by a demand read */
     uint32_t max_wait_ms;         /* longest demand read */

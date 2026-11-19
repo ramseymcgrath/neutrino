@@ -233,10 +233,11 @@ static void test_sequential(void)
     }
     drain();
     CHECK_EQ(bad, 0);
-    printf("  seq: reads %u hits %u pending %u direct %u pf %u/%u fail %u\n", rp.st.ring_reads, rp.st.hits,
-           rp.st.pending_hits, rp.st.direct, rp.st.pf_ok, rp.st.pf_issued, rp.st.pf_fail);
+    printf("  seq: reads %u hits %u pending %u direct %u pf %u/%u short %u fail %u\n", rp.st.ring_reads, rp.st.hits,
+           rp.st.pending_hits, rp.st.direct, rp.st.pf_ok, rp.st.pf_issued, rp.st.pf_short, rp.st.pf_fail);
     CHECK(rp.st.hits + rp.st.pending_hits > rp.st.ring_reads * 95 / 100);
-    CHECK(rp.st.pf_fail <= 12); /* only the window past end of file */
+    CHECK_EQ(rp.st.pf_fail, 0);
+    CHECK(rp.st.pf_short <= 12); /* only the window past end of file */
     CHECK_EQ(bad_copies, 0);
     CHECK(copies_into_ring > 0);
     CHECK(posted_max <= 11 + RP_DIRECT_DEPTH);

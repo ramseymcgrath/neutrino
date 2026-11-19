@@ -23,6 +23,7 @@
 #define MAX_WRITE_MSG      (64 * 1024) /* spec: writes of <= 64 KiB recommended */
 
 static udprdma_socket_t *g_socket = NULL;
+static uint16_t g_payload_hint = 0; /* mtu= module arg (0 = probe) */
 #ifdef FEATURE_UDPFS_IOMAN
 static int g_buf_sema = -1; /* see _buf_lock */
 #endif
@@ -113,6 +114,11 @@ static void _track_del(int32_t h)
 /*
  * Core UDPFS initialization (socket + v2 HELLO / payload probe)
  */
+void udpfs_core_set_payload_hint(uint16_t hint)
+{
+    g_payload_hint = hint;
+}
+
 int udpfs_core_init(void)
 {
     int ret;
@@ -138,7 +144,7 @@ int udpfs_core_init(void)
         M_DEBUG("UDPFS: failed to create socket\n");
         return -1;
     }
-    ret = udprdma_connect(g_socket, 0, CONNECT_TIMEOUT_MS);
+    ret = udprdma_connect(g_socket, g_payload_hint, CONNECT_TIMEOUT_MS);
     if (ret != UDPRDMA_OK) {
         M_DEBUG("UDPFS: server not found\n");
         udprdma_destroy(g_socket);
@@ -506,6 +512,16 @@ int udpfs_core_rmdir(const char *path)
  * Block device operations (BD and FHI)
  */
 #if defined(FEATURE_UDPFS_BD) || defined(FEATURE_UDPFS_FHI)
+
+udprdma_socket_t *udpfs_core_socket(void)
+{
+    return g_socket;
+}
+
+int udpfs_core_handle_ok(int32_t handle)
+{
+    return udprdma_is_connected(g_socket) && _handle_ok(handle);
+}
 
 /* BREAD in UDPFS_MAX_SECTOR_READ chunks, up to UDPRDMA_MAX_POSTED in flight
  * (non-mutating, R13 allows pipelining). Returns count or negative errno. */

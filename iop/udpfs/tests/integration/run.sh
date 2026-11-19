@@ -39,6 +39,7 @@ start_proxy() { "$BIN/linkproxy" -listen-disc 127.0.0.1:$PD -listen-data 127.0.0
 stop_proxy() { kill $PROXY 2>/dev/null; wait $PROXY 2>/dev/null; }
 proxy_stats() { exec 3<>/dev/udp/127.0.0.1/$CTL; printf stats >&3; timeout 1 head -c 400 <&3; echo; exec 3>&-; }
 
+udpctl() { echo "bash -c 'printf \"$1\" > /dev/udp/127.0.0.1/$CTL'"; }
 FAIL=0
 pass() { echo "PASS $1"; }
 fail() { echo "FAIL $1"; FAIL=1; }
@@ -51,7 +52,7 @@ run() { echo "+ $*"; timeout 180 "$H" "$@"; }
 "$WORK/server.sh"
 (cd "$UDPFSD" && go build -o "$BIN/udpfs2-client" ./cmd/udpfs2-client) || exit 1
 
-if [ "${ONLY:-}" != extra ]; then
+if [ "${ONLY:-}" != extra ] && [ "${ONLY:-}" != fhi ]; then
 if [ "${ONLY:-}" != new ]; then
 echo "=== 1a. 32 MiB read, 64 KiB x depth 4, loopback"
 if run --disc 127.0.0.1:$SD read big.bin "$WORK/out1a" && check_sha loopback "$WORK/out1a"; then pass 1a; else fail 1a; fi
@@ -93,7 +94,6 @@ proxy_stats; stop_proxy
 fi # ONLY=new skips 1-5
 srv_stats() { kill -USR1 "$(cat "$WORK/server.pid")"; sleep 0.3; grep "udpfsd2 stats" "$WORK/server.log" | tail -1; }
 statval() { echo "$1" | sed -n "s/.* $2=\([0-9]*\).*/\1/p"; }
-udpctl() { echo "bash -c 'printf \"$1\" > /dev/udp/127.0.0.1/$CTL'"; }
 
 # down: 16 KiB WRITEs (12 packets, inside the 16-packet window) so the
 # request after the hook reaches the server whole while its reply is lost:
@@ -144,6 +144,63 @@ if [ $RC = 0 ] && echo "$OUT" | grep -q 'reissued=0' && echo "$OUT" | grep -q 'r
 stop_proxy
 
 fi # ONLY
+
+if [ -z "${ONLY:-}" ] || [ "${ONLY:-}" = fhi ]; then
+# Task 11: the fhi read path (rapath + ra, the code udpfs_fhi.c runs).
+FH="$WORK/h/${FHB:-fhiharness}"
+FRA=${FHI_RA:-}           # empty = harness default (the module default)
+RAOPT=${FRA:+--ra $FRA}
+frun() { echo "+ fhiharness $*"; timeout ${FT:-300} "$FH" "$@"; }
+fcheck() { # name out log: sha + fill check + numbers
+  local s; s=$(sha256sum "$2" | cut -d' ' -f1); echo "$1 sha256 $s (source $SRC64_SHA)"
+  [ "$s" = "$SRC64_SHA" ] && grep -q ' 0 violations, 0 arm errors' "$3"
+}
+head -c $((64 * MIB)) /dev/urandom > "$ROOT/big64.bin"
+SRC64_SHA=$(sha256sum "$ROOT/big64.bin" | cut -d' ' -f1)
+"$WORK/server.sh"
+
+for ra in ${FHI_SWEEP:-}; do
+  echo "=== info: fhi seq 64 MiB, WAN, ra=$ra"
+  start_proxy $WAN
+  frun --disc 127.0.0.1:$PD --ra $ra seq big64.bin "$WORK/sweep" > "$WORK/sweep.log" 2>&1; cat "$WORK/sweep.log"
+  fcheck "ra$ra" "$WORK/sweep" "$WORK/sweep.log" || echo "(sweep ra=$ra: check failed)"
+  stop_proxy
+done
+
+echo "=== 11a. GATE: fhi seq 64 MiB, 16 KiB demand reads, WAN proxy (80 +-20 ms, 1% loss, 20 Mbit/s) ${FRA:+ra=$FRA}"
+start_proxy $WAN
+frun --disc 127.0.0.1:$PD $RAOPT seq big64.bin "$WORK/f11a" > "$WORK/f11a.log" 2>&1; RC=$?
+cat "$WORK/f11a.log"
+MBS=$(sed -n 's/^seq: .* = \([0-9.]*\) MB\/s goodput.*/\1/p' "$WORK/f11a.log")
+echo "goodput ${MBS:-?} MB/s (gate >= 1.35)"
+if [ $RC = 0 ] && fcheck gate "$WORK/f11a" "$WORK/f11a.log" && awk "BEGIN{exit !(${MBS:-0} >= 1.35)}"; then
+  pass 11a; else fail 11a; fi
+proxy_stats; stop_proxy
+
+echo "=== 11b. random mixed reads + writes vs reference (loopback 20000 ops, then WAN 600 ops)"
+head -c $((16 * MIB)) /dev/urandom > "$ROOT/rw.bin"; cp "$ROOT/rw.bin" "$WORK/rw.ref"
+if frun --disc 127.0.0.1:$SD $RAOPT --ops 20000 --seed 1 random rw.bin "$WORK/rw.ref"; then pass 11b-loopback; else fail 11b-loopback; fi
+cp "$ROOT/rw.bin" "$WORK/rw.ref"
+start_proxy $WAN
+if FT=900 frun --disc 127.0.0.1:$PD $RAOPT --ops 600 --seed 2 random rw.bin "$WORK/rw.ref"; then pass 11b-wan; else fail 11b-wan; fi
+stop_proxy
+
+echo "=== 11c. ra=0: seq 64 MiB (loopback) and random mixed (loopback)"
+frun --disc 127.0.0.1:$SD --ra 0 seq big64.bin "$WORK/f11c" > "$WORK/f11c.log" 2>&1; RC=$?
+cat "$WORK/f11c.log"
+if [ $RC = 0 ] && fcheck ra0 "$WORK/f11c" "$WORK/f11c.log" && grep -q 'ring 0 KiB' "$WORK/f11c.log"; then pass 11c-seq; else fail 11c-seq; fi
+cp "$ROOT/rw.bin" "$WORK/rw.ref"
+if frun --disc 127.0.0.1:$SD --ra 0 --ops 5000 --seed 3 random rw.bin "$WORK/rw.ref"; then pass 11c-random; else fail 11c-random; fi
+
+echo "=== 11d. fhi seq 64 MiB, WAN, server blackholed 5 s at 24 MiB"
+start_proxy $WAN
+frun --disc 127.0.0.1:$PD $RAOPT --hook-at $((24 * MIB)) --hook-cmd "$(udpctl "blackhole 5000")" \
+  seq big64.bin "$WORK/f11d" > "$WORK/f11d.log" 2>&1; RC=$?
+cat "$WORK/f11d.log"
+if [ $RC = 0 ] && fcheck blackhole "$WORK/f11d" "$WORK/f11d.log" && grep -q 'resumes [1-9]' "$WORK/f11d.log" && \
+   grep -q 'sessions_lost 0' "$WORK/f11d.log"; then pass 11d; else fail 11d; fi
+proxy_stats; stop_proxy
+fi # fhi
 
 if [ "${EXTRA:-0}" = 1 ] || [ "${ONLY:-}" = extra ]; then
   echo "=== info: Go reference client (udpfs2client), same WAN proxy, 64 KiB x depth 4"

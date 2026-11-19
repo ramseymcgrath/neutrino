@@ -436,8 +436,14 @@ int udprdma_wait_recv(udprdma_socket_t *s, uint32_t request_id, uint32_t timeout
         /* Clear our bit before checking: a wake after the check stays set. */
         ClearEventFlag(s->req_ef, ~w.bit);
         r = conn_take(&s->c, request_id, app_hdr_len);
-        if (r != CONN_EAGAIN)
+        if (r != CONN_EAGAIN) {
+            /* Task 11: a demand read and the prefetch thread may both wait
+             * for one id; whoever takes the reply wakes the other, whose
+             * conn_take then finds the id gone (UDPRDMA_ERR_INVAL). */
+            if (r != CONN_EINVAL)
+                SetEventFlag(s->req_ef, w.bit);
             break;
+        }
         if (w.fired) {
             r = UDPRDMA_ERR_TIMEOUT;
             break;

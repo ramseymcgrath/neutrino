@@ -13,6 +13,9 @@
 #include <iomanX.h>
 
 /* Initialize core UDPFS (socket + discovery) */
+/* mtu= override for the connect probe (call before udpfs_core_init). */
+void udpfs_core_set_payload_hint(uint16_t hint);
+
 int udpfs_core_init(void);
 
 /* Cleanup core UDPFS */
@@ -77,5 +80,10 @@ int udpfs_core_bwrite(int32_t handle, uint64_t sector, const void *buffer, uint3
  * Returns sector count on success (sectors = 512 bytes), negative errno on error
  */
 int udpfs_core_get_sector_count(int32_t handle);
+
+/* BD/FHI: the transport socket and the handle check bread/bwrite use
+ * (Task 11: the fhi read path drives the socket directly). */
+struct udprdma_socket *udpfs_core_socket(void);
+int udpfs_core_handle_ok(int32_t handle);
 
 #endif /* UDPFS_CORE_H */

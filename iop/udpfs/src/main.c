@@ -10,7 +10,7 @@ int udpfs_bd_init(void);
 int udpfs_init(void);
 #endif
 #ifdef FEATURE_UDPFS_FHI
-int fhi_init(void);
+int fhi_init(int argc, char *argv[]);
 #endif
 
 IRX_ID(MODNAME, 0x2, 0x1A);
@@ -21,7 +21,9 @@ extern struct irx_export_table _exp_fhi __attribute__((section("data")));
 
 int _start(int argc, char *argv[])
 {
+#ifndef FEATURE_UDPFS_FHI
     (void)argc; (void)argv;
+#endif
 
     /* Start udpfs as local IOP file system: "udpfs:" */
 #ifdef FEATURE_UDPFS_IOMAN
@@ -39,7 +41,7 @@ int _start(int argc, char *argv[])
         M_DEBUG("udpfs: module already loaded\n");
         return MODULE_NO_RESIDENT_END;
     }
-    fhi_init();
+    fhi_init(argc, argv); /* ra= mtu= rlim= */
 #endif
 
     return MODULE_RESIDENT_END;

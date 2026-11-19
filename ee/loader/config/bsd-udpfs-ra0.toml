@@ -1,0 +1,28 @@
+# Name of loaded config, to show to user
+name = "UDPFS driver (read-ahead off)"
+
+# Drivers this driver depends on (config file must exist)
+depends = ["i_dev9_hidden"]
+
+# Modules to load
+[[module]]
+file = "iomanX.irx"
+env = ["LE"]
+[[module]]
+file = "fileXio.irx"
+env = ["LE"]
+[[module]]
+file = "smap.irx"
+env = ["LE", "EE"]
+[[module]]
+file = "ministack.irx"
+args = ["ip=192.168.1.10"]
+env = ["LE", "EE"]
+[[module]]
+file = "udpfs_ioman.irx"
+env = ["LE"]
+[[module]]
+file = "udpfs_fhi.irx"
+# read-ahead off: no IOP RAM taken (selected per title via udpfs-ra0.toml)
+args = ["ra=0", "rlim=600"]
+env = ["EE"]

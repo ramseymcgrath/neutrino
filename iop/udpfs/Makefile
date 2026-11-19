@@ -18,7 +18,7 @@ else ifeq ($(UDPFS_IOMAN),1)
   IOP_BIN = udpfs_ioman.irx
 else ifeq ($(UDPFS_FHI),1)
   IOP_CFLAGS += -DUDPRDMA_MAX_SOCKETS=1 -DFEATURE_UDPFS_FHI
-  IOP_OBJS = $(IOP_OBJS_COMMON) udprdma.o udpfs_core.o udpfs_fhi.o
+  IOP_OBJS = $(IOP_OBJS_COMMON) udprdma.o udpfs_core.o udpfs_fhi.o v2/ra.o v2/rapath.o
   IOP_OBJS_DIR = obj.udpfs_fhi/
   IOP_BIN = udpfs_fhi.irx
 endif

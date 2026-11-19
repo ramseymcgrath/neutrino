@@ -85,6 +85,8 @@ void rp_init(rp_t *rp, const rp_ops_t *ops, void *ring, uint32_t ring_bytes, uin
         ra_init(&rp->ra, ring, ring_bytes, slot_bytes); /* nslots 0 on failure */
     if (rp->ra.nslots < 2)
         rp->ra.nslots = 0; /* one slot cannot run ahead of the reader */
+    else if (rp->pf_max > rp->ra.nslots - 1)
+        rp->pf_max = rp->ra.nslots - 1; /* the window is nslots - 1 slots */
 }
 
 /* Lock held. The reply of fill f was collected: r data bytes (or an
@@ -92,11 +94,13 @@ void rp_init(rp_t *rp, const rp_ops_t *ops, void *ring, uint32_t ring_bytes, uin
 static void fill_complete(rp_t *rp, rp_fill_t *f, int r, uint32_t rhl)
 {
     uint32_t want = f->req.nsect * RA_SECTOR_SIZE;
-    int ok = reply_result(f->res, rhl, r) == (int)want;
+    int rr = reply_result(f->res, rhl, r), ok = rr == (int)want;
     mark(rp, f, 0);
     ra_fill_done(&rp->ra, &f->req, ok);
     if (ok)
         rp->st.pf_ok++;
+    else if (rr >= 0)
+        rp->st.pf_short++; /* end of file */
     else
         rp->st.pf_fail++;
     f->used = 0;

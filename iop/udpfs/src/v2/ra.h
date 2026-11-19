@@ -1,7 +1,8 @@
 /*
  * Read-ahead cache: a ring of fixed-size slots in caller-provided memory,
  * filled by prefetches for detected sequential streams. Sector = 2048 B.
- * No allocation, no IOP headers, no division except in ra_init.
+ * No allocation, no IOP headers, no division except in ra_init and
+ * stream_ahead (a few per prefetch).
  *
  * Caller protocol (one read of fid/lsn/nsect into dst):
  *   n = ra_lookup(ra, fid, lsn, nsect, dst);   // nsect on full hit, else 0

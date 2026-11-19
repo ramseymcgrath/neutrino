@@ -5,12 +5,23 @@
  * Uses pre-opened server-side file handles stored in fhi_fileid struct
  * (populated by EE loader during LE phase via smap_udpfs_ioman.irx).
  *
- * Uses BREAD/BWRITE for single-round-trip sector I/O.
- * Modeled after mmcefhi.
+ * Task 11: reads go through the fhi read path (v2/rapath.c): a read-ahead
+ * ring allocated at module start plus a prefetch thread (priority 7,
+ * between the network thread at 6 and cdvdman at 8). This file is only
+ * the IOP glue (semaphores, thread, udprdma calls); the host harness in
+ * tests/integration runs the same rapath.c over its own glue.
+ *
+ * Module args (bsd-udpfs*.toml, udpfs_fhi args):
+ *   ra=<KiB>   read-ahead ring (default FHI_RA_DEFAULT_KIB; 0 = off; less
+ *              than two 64 KiB slots = off). Halved until it allocates.
+ *   mtu=<B>    max payload hint for the connect probe (0 = probe).
+ *   rlim=<s>   demand reads give up after this many seconds (default 600,
+ *              0 = never). Writes never give up.
  */
 
 #include <errno.h>
 #include <stdint.h>
+#include <sysmem.h>
 #include <thbase.h>
 #include <thsemap.h>
 #include <stdio.h>
@@ -18,15 +29,114 @@
 
 #include "main.h"
 #include "udpfs_core.h"
+#include "udprdma.h"
 #include "fhi_fileid_config.h"
+#include "v2/rapath.h"
 
+#define FHI_RA_DEFAULT_KIB 768 /* see task-11-report.md: WAN Goal 1 sizing */
+#define FHI_RA_SLOT        (64u * 1024u)
+#define FHI_RA_MIN         (2u * FHI_RA_SLOT)
+#define FHI_PF_PRIO        7
+#define FHI_PF_STACK       0x800
+/* Transport slots: prefetch keeps at most CONN_SLOTS (16) minus the direct
+ * read pipeline minus 2 (one mutating write, one spare for a zombie). */
+#define FHI_PF_MAX         (16u - RP_DIRECT_DEPTH - 2u)
 
 /* Module settings - populated by EE loader via MODULE_SETTINGS_MAGIC scan */
 struct fhi_fileid fhi = {MODULE_SETTINGS_MAGIC};
 
-/* Semaphore for thread-safe I/O operations */
-static int g_sema = -1;
+static int g_sema = -1; /* rapath lock */
+static int g_kick = -1; /* prefetch thread wake-up */
+static rp_t g_rp;
+static uint32_t g_gen;
+static uint32_t g_ra_kib = FHI_RA_DEFAULT_KIB, g_rlim_s = 600, g_mtu = 0;
 
+/* ---- rapath ops over udprdma ---- */
+
+static int o_post(void *ctx, void *buf, uint32_t cap, void *rhdr, uint32_t rhcap, uint32_t *id)
+{
+    return udprdma_post_recv((udprdma_socket_t *)ctx, id, buf, cap, rhdr, rhcap) == UDPRDMA_OK ? 0 : -1;
+}
+
+static int o_send(void *ctx, uint32_t id, const void *hdr, uint32_t hlen)
+{
+    return udprdma_send_msg((udprdma_socket_t *)ctx, id, hdr, hlen, NULL, 0, 0) == UDPRDMA_OK ? 0 : -1;
+}
+
+static int o_wait(void *ctx, uint32_t id, uint32_t timeout_ms, uint32_t *rhl)
+{
+    int r = udprdma_wait_recv((udprdma_socket_t *)ctx, id, timeout_ms, rhl);
+    if (r == UDPRDMA_ERR_TIMEOUT)
+        return RP_ETIMEDOUT;
+    if (r == UDPRDMA_ERR_INVAL)
+        return RP_EGONE; /* the other waiter collected it */
+    return r;
+}
+
+static int o_cancel(void *ctx, uint32_t id)
+{
+    return udprdma_cancel_recv((udprdma_socket_t *)ctx, id);
+}
+
+static int o_bwrite(void *ctx, int32_t handle, uint32_t sector, const void *buf, uint32_t count)
+{
+    (void)ctx;
+    return udpfs_core_bwrite(handle, (uint64_t)sector, buf, count, 512);
+}
+
+static void o_lock(void *ctx)
+{
+    (void)ctx;
+    WaitSema(g_sema);
+}
+
+static void o_unlock(void *ctx)
+{
+    (void)ctx;
+    SignalSema(g_sema);
+}
+
+static void o_kick(void *ctx)
+{
+    (void)ctx;
+    SignalSema(g_kick); /* max 1: an extra kick is dropped */
+}
+
+static void o_idle(void *ctx)
+{
+    (void)ctx;
+    WaitSema(g_kick);
+}
+
+static uint32_t o_now(void *ctx)
+{
+    iop_sys_clock_t clk;
+    u32 sec, usec;
+    (void)ctx;
+    GetSystemTime(&clk);
+    SysClock2USec(&clk, &sec, &usec);
+    return sec * 1000u + usec / 1000u;
+}
+
+static void prefetch_thread(void *arg)
+{
+    (void)arg;
+    for (;;)
+        rp_worker_step(&g_rp, 1000);
+}
+
+/* Session changed (handles invalid, reads fail): drop the cache. */
+static void check_gen(void)
+{
+    uint32_t gen = udprdma_session_gen(udpfs_core_socket());
+    int i;
+    if (gen == g_gen)
+        return;
+    g_gen = gen;
+    for (i = 0; i < FHI_MAX_FILES; i++)
+        if (fhi.file[i].id >= 0)
+            rp_invalidate_file(&g_rp, fhi.file[i].id);
+}
 
 /*
  * FHI interface: get file size in 512-byte sectors
@@ -40,7 +150,7 @@ uint32_t fhi_size(int file_handle)
 }
 
 /*
- * FHI interface: read sectors from file (retry + chunking handled by udpfs_bread)
+ * FHI interface: read sectors from file
  */
 int fhi_read(int file_handle, void *buffer, unsigned int sector_start, unsigned int sector_count)
 {
@@ -50,86 +160,156 @@ int fhi_read(int file_handle, void *buffer, unsigned int sector_start, unsigned 
     M_DEBUG("%s(file_handle=%d, sector_start=%u, sector_count=%u)\n",
         __FUNCTION__, file_handle, sector_start, sector_count);
 
-    if (file_handle < 0 || file_handle >= FHI_MAX_FILES)
+    if (file_handle < 0 || file_handle >= FHI_MAX_FILES || g_sema < 0)
         return 0;
-    if (!udpfs_core_is_connected())
-        return 0;
-
     server_handle = fhi.file[file_handle].id;
-    if (server_handle < 0)
+    check_gen();
+    if (server_handle < 0 || !udpfs_core_handle_ok(server_handle))
         return 0;
 
-    WaitSema(g_sema);
-
-    ret = udpfs_core_bread(server_handle, (uint64_t)sector_start, buffer, sector_count, 512);
+    ret = rp_read(&g_rp, server_handle, sector_start, buffer, sector_count);
     if (ret < 0) {
-        M_DEBUG("udpfs_fhi: read failed\n");
-        SignalSema(g_sema);
+        M_DEBUG("udpfs_fhi: read failed (%d)\n", ret);
         return 0;
     }
-
-    SignalSema(g_sema);
     return sector_count;
 }
 
 /*
- * FHI interface: write sectors to file
+ * FHI interface: write sectors to file (R13 via udprdma_call; the written
+ * range is invalidated in the ring at issue and at reply)
  */
 int fhi_write(int file_handle, const void *buffer, unsigned int sector_start, unsigned int sector_count)
 {
     int32_t server_handle;
 
-    if (file_handle < 0 || file_handle >= FHI_MAX_FILES)
+    if (file_handle < 0 || file_handle >= FHI_MAX_FILES || g_sema < 0)
         return 0;
-    if (!udpfs_core_is_connected())
-        return 0;
-
     server_handle = fhi.file[file_handle].id;
-    if (server_handle < 0)
+    check_gen();
+    if (server_handle < 0 || !udpfs_core_handle_ok(server_handle))
         return 0;
 
-    WaitSema(g_sema);
-
-    if (udpfs_core_bwrite(server_handle,
-            (uint64_t)sector_start, buffer, sector_count, 512) < 0) {
+    if (rp_write(&g_rp, server_handle, sector_start, buffer, sector_count) < 0) {
         M_DEBUG("udpfs_fhi: write failed\n");
-        SignalSema(g_sema);
         return 0;
     }
-
-    SignalSema(g_sema);
     return sector_count;
 }
 
+static uint32_t parse_u32(const char *s)
+{
+    uint32_t v = 0;
+    while (*s >= '0' && *s <= '9')
+        v = v * 10u + (uint32_t)(*s++ - '0');
+    return v;
+}
+
+static int arg_is(const char *a, const char *key, const char **val)
+{
+    while (*key && *a == *key) {
+        a++;
+        key++;
+    }
+    if (*key)
+        return 0;
+    *val = a;
+    return 1;
+}
+
+/*
+ * Ring at module start, before the game loads its IOP modules: the
+ * requested size, halved on failure down to two slots.
+ */
+static void *ring_alloc(uint32_t *bytes)
+{
+    uint32_t want = g_ra_kib * 1024u;
+    void *p = NULL;
+
+    want -= want % FHI_RA_SLOT;
+    printf("udpfs_fhi: IOP free %u B (largest %u B), ra=%u KiB requested\n",
+        (unsigned)QueryTotalFreeMemSize(), (unsigned)QueryMaxFreeMemSize(), (unsigned)g_ra_kib);
+    while (want >= FHI_RA_MIN) {
+        p = AllocSysMemory(ALLOC_FIRST, want, NULL);
+        if (p != NULL)
+            break;
+        want = (want >> 1) - ((want >> 1) % FHI_RA_SLOT);
+    }
+    *bytes = p ? want : 0;
+    printf("udpfs_fhi: read-ahead ring %u KiB (%u slots), IOP free now %u B\n",
+        (unsigned)(*bytes / 1024u), (unsigned)(*bytes / FHI_RA_SLOT), (unsigned)QueryTotalFreeMemSize());
+    return p;
+}
 
 /*
  * Initialize UDPFS FHI driver (fhi_init export)
  */
-int fhi_init(void)
+int fhi_init(int argc, char *argv[])
 {
+    static const rp_ops_t ops_tmpl = {NULL, o_post, o_send, o_wait, o_cancel, o_bwrite, o_lock, o_unlock,
+                                      o_kick, o_idle, o_now, NULL};
+    rp_ops_t ops = ops_tmpl;
     iop_sema_t sema_info;
-    int ret;
+    iop_thread_t th;
+    uint32_t ring_bytes = 0;
+    void *ring = NULL;
+    int i, ret, tid;
 
     M_DEBUG("UDPFS FHI over UDPRDMA\n");
 
-    /* Create semaphore for thread safety */
+    for (i = 1; i < argc; i++) {
+        const char *v;
+        if (arg_is(argv[i], "ra=", &v))
+            g_ra_kib = parse_u32(v);
+        else if (arg_is(argv[i], "mtu=", &v))
+            g_mtu = parse_u32(v);
+        else if (arg_is(argv[i], "rlim=", &v))
+            g_rlim_s = parse_u32(v);
+    }
+    if (g_mtu > 0xFFFF)
+        g_mtu = 0;
+    udpfs_core_set_payload_hint((uint16_t)g_mtu);
+
     sema_info.attr = 0;
+    sema_info.option = 0;
     sema_info.initial = 1;
     sema_info.max = 1;
     g_sema = CreateSema(&sema_info);
-    if (g_sema < 0) {
-        M_DEBUG("udpfs_fhi: failed to create semaphore\n");
+    sema_info.initial = 0;
+    g_kick = CreateSema(&sema_info);
+    if (g_sema < 0 || g_kick < 0) {
+        M_DEBUG("udpfs_fhi: failed to create semaphores\n");
         return MODULE_NO_RESIDENT_END;
     }
 
-    /* Initialize core UDPFS */
     ret = udpfs_core_init();
     if (ret < 0) {
         DeleteSema(g_sema);
-        g_sema = -1;
+        DeleteSema(g_kick);
+        g_sema = g_kick = -1;
         return MODULE_NO_RESIDENT_END;
     }
+    g_gen = udprdma_session_gen(udpfs_core_socket());
 
-    M_DEBUG("udpfs_fhi: ready\n");
+    if (g_ra_kib)
+        ring = ring_alloc(&ring_bytes);
+    ops.ctx = udpfs_core_socket();
+    rp_init(&g_rp, &ops, ring, ring_bytes, FHI_RA_SLOT, FHI_PF_MAX, g_rlim_s);
+
+    if (g_rp.ra.nslots) {
+        th.attr = TH_C;
+        th.thread = prefetch_thread;
+        th.priority = FHI_PF_PRIO;
+        th.stacksize = FHI_PF_STACK;
+        th.option = 0;
+        tid = CreateThread(&th);
+        if (tid < 0 || StartThread(tid, NULL) < 0) {
+            /* No worker: demand reads still collect their own fills
+             * (RA_PENDING path), only idle-time harvesting is lost. */
+            printf("udpfs_fhi: prefetch thread failed (%d)\n", tid);
+        }
+    }
+    printf("udpfs_fhi: ready, ra %u KiB pf_max %u rlim %u s mtu %u\n", (unsigned)(ring_bytes / 1024u),
+        (unsigned)g_rp.pf_max, (unsigned)g_rlim_s, (unsigned)g_mtu);
     return MODULE_RESIDENT_END;
 }

@@ -57,7 +57,9 @@ static void h_wake(void *ctx, uint32_t bits)
 
 static void h_copy(void *ctx, void *rx, uint32_t off, void *dst, uint32_t len)
 {
-    (void)ctx;
+    hostconn_t *h = ctx;
+    if (h->copy_hook)
+        h->copy_hook(h->hook_arg, dst, len);
     memcpy(dst, (const uint8_t *)rx + off, len);
 }
 
@@ -194,10 +196,33 @@ void hc_close(hostconn_t *h)
 
 int hc_wait(hostconn_t *h, uint32_t id, uint32_t *rhdr_len)
 {
+    return hc_wait_timeout(h, id, 0, rhdr_len);
+}
+
+int hc_wait_timeout(hostconn_t *h, uint32_t id, uint32_t timeout_ms, uint32_t *rhdr_len)
+{
+    struct timespec dl;
     int r;
+    clock_gettime(CLOCK_REALTIME, &dl);
+    dl.tv_sec += timeout_ms / 1000u;
+    dl.tv_nsec += (long)(timeout_ms % 1000u) * 1000000L;
+    if (dl.tv_nsec >= 1000000000L) {
+        dl.tv_sec++;
+        dl.tv_nsec -= 1000000000L;
+    }
     pthread_mutex_lock(&h->wmu);
-    while ((r = conn_take(&h->c, id, rhdr_len)) == CONN_EAGAIN)
-        pthread_cond_wait(&h->wcv, &h->wmu);
+    while ((r = conn_take(&h->c, id, rhdr_len)) == CONN_EAGAIN) {
+        if (!timeout_ms)
+            pthread_cond_wait(&h->wcv, &h->wmu);
+        else if (pthread_cond_timedwait(&h->wcv, &h->wmu, &dl) == ETIMEDOUT) {
+            r = conn_take(&h->c, id, rhdr_len);
+            break;
+        }
+    }
+    /* Another thread may wait for the same id (udprdma_wait_recv does the
+     * same with the slot's event bit): let it see the id is gone. */
+    if (r != CONN_EAGAIN && r != CONN_EINVAL)
+        pthread_cond_broadcast(&h->wcv);
     pthread_mutex_unlock(&h->wmu);
     return r;
 }

@@ -24,6 +24,9 @@ typedef struct
     pthread_mutex_t mut; /* R13 */
     pthread_t thr;
     volatile int stop;
+    /* Test hook: called before each payload copy into a posted buffer. */
+    void (*copy_hook)(void *arg, const void *dst, uint32_t len);
+    void *hook_arg;
     uint8_t rxbuf[2048];
 } hostconn_t;
 
@@ -41,6 +44,9 @@ int hc_call(hostconn_t *h, const void *hdr, uint32_t hdr_len, const void *data, 
 int hc_start(hostconn_t *h, const void *hdr, uint32_t hdr_len, void *rbuf, uint32_t rcap,
              void *rhdr, uint32_t rhcap, uint32_t *id);
 int hc_wait(hostconn_t *h, uint32_t id, uint32_t *rhdr_len);
+/* As hc_wait, at most timeout_ms (0 = forever): CONN_EAGAIN on timeout
+ * (still posted). CONN_EINVAL: id unknown (another thread took it). */
+int hc_wait_timeout(hostconn_t *h, uint32_t id, uint32_t timeout_ms, uint32_t *rhdr_len);
 int hc_cancel(hostconn_t *h, uint32_t id);
 
 #endif

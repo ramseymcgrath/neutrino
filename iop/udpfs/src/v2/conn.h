@@ -30,7 +30,7 @@
 #include "rto.h"
 
 #ifndef CONN_SLOTS
-#define CONN_SLOTS 8 /* request slots (posted + zombie); wake bits 8..8+N-1 */
+#define CONN_SLOTS 16 /* request slots (posted + zombie); wake bits 8..8+N-1 (Task 11: 8 -> 16) */
 #endif
 #define CONN_TX_WIN      16 /* sender window, packets (power of 2) */
 #define CONN_ACKQ        32 /* queued immediate ACKs (one per arrival) */

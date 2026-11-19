@@ -65,6 +65,14 @@ I_ClearEventFlag
 I_DeleteEventFlag
 thevent_IMPORTS_end
 
+#ifdef FEATURE_UDPFS_FHI
+sysmem_IMPORTS_start
+I_AllocSysMemory
+I_QueryMaxFreeMemSize
+I_QueryTotalFreeMemSize
+sysmem_IMPORTS_end
+#endif
+
 thsemap_IMPORTS_start
 I_CreateSema
 I_SignalSema
