@@ -234,6 +234,14 @@ int hc_call(hostconn_t *h, const void *hdr, uint32_t hdr_len, const void *data, 
     r = conn_post(&h->c, rbuf, rcap, rhdr, rhcap, &id); /* post before send */
     if (r >= 0) {
         r = conn_send(&h->c, id, hdr, hdr_len, data, data_len, mutating);
+        if (r == CONN_EBUSY) {
+            /* A canceled mutating request still holds R13 (until its reply
+             * is discarded or a reset): wait for the CONN wake. */
+            pthread_mutex_lock(&h->wmu);
+            while ((r = conn_send(&h->c, id, hdr, hdr_len, data, data_len, mutating)) == CONN_EBUSY)
+                pthread_cond_wait(&h->wcv, &h->wmu);
+            pthread_mutex_unlock(&h->wmu);
+        }
         if (r < 0)
             hc_cancel(h, id);
         else

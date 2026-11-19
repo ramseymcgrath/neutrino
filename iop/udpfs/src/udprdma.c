@@ -49,8 +49,13 @@ struct udprdma_socket
     uint16_t port;
     int net_ef, req_ef, mut_sema, net_tid;
     uint32_t last_stats_us;
-    uint32_t tx_ip;
-    uint16_t tx_port;
+    /* Pre-initialised headers, one per destination: switching between the
+     * peer (ACK/DATA/resume unicast) and discovery broadcast never runs
+     * udp_packet_init / arp_resolve again (up to 500 ms) on the hot path. */
+    udp_packet_t hdr_disc, hdr_peer;
+    uint32_t peer_ip;
+    uint16_t peer_port;
+    uint8_t have_peer_hdr;
     tx_frame_t tx; /* network thread only */
 };
 
@@ -124,13 +129,19 @@ static int op_send(void *ctx, uint32_t ip, uint16_t port, const uint8_t *hdr, ui
     uint8_t *p = (uint8_t *)&s->tx.pkt.align;
     if (hdr_len + data_len > 2 + sizeof(s->tx.body))
         return -1;
-    if (ip != s->tx_ip || port != s->tx_port) {
-        /* Resolves the MAC (ARP) for unicast: thread context, may block. */
-        udp_packet_init(&s->tx.pkt, ip, port);
-        s->tx_ip = ip;
-        s->tx_port = port;
+    if (ip == 0xFFFFFFFF && port == W2_DISCOVERY_PORT) {
+        memcpy(&s->tx.pkt, &s->hdr_disc, sizeof(udp_packet_t));
+    } else {
+        if (!s->have_peer_hdr || ip != s->peer_ip || port != s->peer_port) {
+            /* New peer: resolve its MAC (ARP) once. Thread context. */
+            udp_packet_init(&s->hdr_peer, ip, port);
+            s->peer_ip = ip;
+            s->peer_port = port;
+            s->have_peer_hdr = 1;
+        }
+        memcpy(&s->tx.pkt, &s->hdr_peer, sizeof(udp_packet_t));
     }
-    memcpy(p, hdr, hdr_len);
+    memcpy(p, hdr, hdr_len); /* the v2 header starts at the align bytes */
     if (data_len == 0)
         return udp_packet_send_ll(s->udp, &s->tx.pkt, (uint16_t)hdr_len, NULL, 0);
     if (data == NULL) {
@@ -242,9 +253,7 @@ udprdma_socket_t *udprdma_create(uint16_t port)
     s->mut_sema = CreateSema(&sem);
     if (s->net_ef <= 0 || s->req_ef <= 0 || s->mut_sema <= 0)
         return NULL;
-    s->tx_ip = 0xFFFFFFFF;
-    s->tx_port = W2_DISCOVERY_PORT;
-    udp_packet_init(&s->tx.pkt, s->tx_ip, s->tx_port);
+    udp_packet_init(&s->hdr_disc, 0xFFFFFFFF, W2_DISCOVERY_PORT);
     s->udp = udp_bind(s->port, _ist, s);
     if (s->udp == NULL)
         return NULL;
@@ -270,13 +279,25 @@ int udprdma_connect(udprdma_socket_t *s, uint16_t hint, uint32_t timeout_ms)
 
     if (s == NULL)
         return UDPRDMA_ERR_INVAL;
-    mac = s->tx.pkt.eth.addr_src; /* filled by udp_packet_init */
+    mac = s->hdr_disc.eth.addr_src; /* filled by udp_packet_init */
     /* R14a: >= 32 random bits per boot: timer, MAC, stack address, mixed. */
     GetSystemTime(&clk);
     seed = mix32(clk.lo ^ (clk.hi << 16));
     seed = mix32(seed ^ ((uint32_t)mac[2] << 24 | (uint32_t)mac[3] << 16 | (uint32_t)mac[4] << 8 | mac[5]));
     seed = mix32(seed ^ (uint32_t)&clk ^ ((uint32_t)mac[0] << 8 | mac[1]));
-    id = seed;
+    {
+        /* Scheduling jitter: where 1 ms thread delays land on the
+         * 36.864 MHz system clock (interrupt latency, other threads).
+         * sceCdReadClock is not imported: udpfs_fhi loads before the
+         * in-game cdvdman, and the loader phase may lack it. */
+        int i;
+        for (i = 0; i < 8; i++) {
+            DelayThread(1000);
+            GetSystemTime(&clk);
+            seed = mix32(seed ^ clk.lo ^ ((uint32_t)i << 28));
+        }
+    }
+    id = seed ^ mix32(seed + 0x9e3779b9u);
     GetSystemTime(&clk); /* a few more timer bits for the epoch */
     seed = mix32(seed ^ clk.lo);
 
@@ -452,6 +473,15 @@ int udprdma_call(udprdma_socket_t *s, const void *app_hdr, uint32_t app_hdr_size
     r = udprdma_post_recv(s, &id, rbuf, rbuf_size, reply_hdr, reply_hdr_size);
     if (r == UDPRDMA_OK) {
         r = udprdma_send_msg(s, id, app_hdr, app_hdr_size, data, data_size, flags);
+        while (r == UDPRDMA_ERR_BUSY) {
+            /* A canceled mutating request still holds R13 until the server
+             * is done with it (its reply discarded, or a reset). */
+            u32 bits;
+            ClearEventFlag(s->req_ef, ~CONN_WAKE_CONN);
+            r = udprdma_send_msg(s, id, app_hdr, app_hdr_size, data, data_size, flags);
+            if (r == UDPRDMA_ERR_BUSY)
+                WaitEventFlag(s->req_ef, CONN_WAKE_CONN, WEF_OR, &bits);
+        }
         if (r != UDPRDMA_OK)
             udprdma_cancel_recv(s, id);
         else

@@ -41,7 +41,8 @@
 #define CONN_ACK_EVERY   8
 #define CONN_ACK_DELAY_US     20000u
 #define CONN_HELLO_INTERVAL_US 300000u
-#define CONN_REPROBE_US       3000000u /* unanswered resume: step payload down */
+#define CONN_REPROBE_US       3000000u /* unanswered resume: next payload, epoch + 1 */
+#define CONN_RESUME_MAX_ADVANCE 8      /* epoch at most + 8 past the adopted one */
 #define CONN_STALL_MIN_US     2000000u /* R17 floor */
 #define CONN_STALL_CAP_US     3000000u
 #define CONN_DUPTHRESH   3
@@ -157,7 +158,11 @@ typedef struct
     uint32_t best_ip;
     uint16_t best_port;
     uint16_t resume_p;
-    uint8_t resume_step;
+    uint8_t resume_step, resume_rounds;
+    uint8_t holding; /* resumed = 1 answered: wait one interval for a 0 */
+    uint16_t hold_p;
+    uint16_t hold_port;
+    uint32_t hold_ip, hold_us;
     uint32_t settle_us, hello_next_us, hello_start_us;
 
     /* receive side */
@@ -182,6 +187,8 @@ typedef struct
     conn_slot_t slots[CONN_SLOTS];
     uint32_t next_id, next_order;
     uint8_t mut_busy;
+    uint8_t mut_cancel;     /* mut_busy held by a canceled mutating request */
+    uint32_t mut_cancel_id; /* ... until its reply is discarded or a reset */
     uint32_t session_gen; /* bumped on session loss (handles invalid) */
 
     uint32_t pending_wake;

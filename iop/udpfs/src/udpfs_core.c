@@ -11,6 +11,7 @@
 #include <errno.h>
 #include <string.h>
 #include <thbase.h>
+#include <thsemap.h>
 #include <stdio.h>
 
 #include "udpfs_core.h"
@@ -22,6 +23,9 @@
 #define MAX_WRITE_MSG      (64 * 1024) /* spec: writes of <= 64 KiB recommended */
 
 static udprdma_socket_t *g_socket = NULL;
+#ifdef FEATURE_UDPFS_IOMAN
+static int g_buf_sema = -1; /* see _buf_lock */
+#endif
 
 /*
  * Request helpers.
@@ -114,6 +118,16 @@ int udpfs_core_init(void)
     int ret;
 
     M_DEBUG("UDPFS: initializing core (UDPRDMA v2)\n");
+#ifdef FEATURE_UDPFS_IOMAN
+    {
+        iop_sema_t sem;
+        sem.attr = 0;
+        sem.option = 0;
+        sem.initial = 1;
+        sem.max = 1;
+        g_buf_sema = CreateSema(&sem);
+    }
+#endif
     g_socket = udprdma_create(UDPFS_PORT);
     if (g_socket == NULL) {
         M_DEBUG("UDPFS: failed to create socket\n");
@@ -155,6 +169,20 @@ int udpfs_core_is_connected(void)
 
 static uint8_t g_path_buf[UDPFS_MAX_PATH + 4] __attribute__((aligned(4)));
 static uint8_t g_name_buf[UDPFS_MAX_PATH + 4] __attribute__((aligned(4)));
+/* Guards g_path_buf / g_name_buf from request to reply: request data is
+ * not copied by the transport (and a re-issue must be byte-identical), so
+ * a concurrent GETSTAT must not overwrite a pending OPEN's path. */
+static void _buf_lock(void)
+{
+    if (g_buf_sema >= 0)
+        WaitSema(g_buf_sema);
+}
+
+static void _buf_unlock(void)
+{
+    if (g_buf_sema >= 0)
+        SignalSema(g_buf_sema);
+}
 
 /* Copy path (leading slashes stripped) into g_path_buf, NUL-padded to 4. */
 static int _path_data(const char *path, uint32_t *len)
@@ -180,12 +208,16 @@ static int _path_op(uint8_t msg_type, const char *path, uint16_t mode)
 
     if (!udprdma_is_connected(g_socket))
         return -EIO;
-    if ((ret = _path_data(path, &plen)) < 0)
+    _buf_lock();
+    if ((ret = _path_data(path, &plen)) < 0) {
+        _buf_unlock();
         return ret;
+    }
     req.msg_type = msg_type;
     req.reserved = 0;
     req.mode = mode;
     ret = _call(&req, sizeof(req), g_path_buf, plen, NULL, 0, &reply, sizeof(reply), 1, &gh);
+    _buf_unlock();
     if (ret < 0)
         return ret;
     if (gh < sizeof(reply) || reply.msg_type != UDPFS_MSG_RESULT_REPLY)
@@ -205,13 +237,17 @@ int udpfs_core_open(const char *path, int flags, int mode, int is_dir, int32_t *
     M_DEBUG("udpfs_core_open(%s, is_dir=%d)\n", path, is_dir);
     if (!udprdma_is_connected(g_socket))
         return -EIO;
-    if ((ret = _path_data(path, &plen)) < 0)
+    _buf_lock();
+    if ((ret = _path_data(path, &plen)) < 0) {
+        _buf_unlock();
         return ret;
+    }
     req.msg_type = UDPFS_MSG_OPEN_REQ;
     req.is_dir = is_dir ? 1 : 0;
     req.flags = flags;
     req.mode = mode;
     ret = _call(&req, sizeof(req), g_path_buf, plen, NULL, 0, rbuf, sizeof(rbuf), 1, &gh);
+    _buf_unlock();
     if (ret < 0)
         return ret;
     if (gh < 20 || reply->msg_type != UDPFS_MSG_OPEN_REPLY)
@@ -375,13 +411,16 @@ int udpfs_core_dread(int32_t handle, iox_stat_t *stat, char *name, int name_max)
     req.reserved[0] = req.reserved[1] = req.reserved[2] = 0;
     req.handle = handle;
     /* v2: 48-byte fixed part in the app header, the name in the data. */
+    _buf_lock();
     ret = _call(&req, sizeof(req), NULL, 0, g_name_buf, sizeof(g_name_buf), &reply, sizeof(reply), 1, &gh);
-    if (ret < 0)
-        return ret;
-    if (gh < sizeof(reply) || reply.msg_type != UDPFS_MSG_DREAD_REPLY)
-        return -EIO;
-    if (reply.result <= 0)
+    if (ret < 0 || gh < sizeof(reply) || reply.msg_type != UDPFS_MSG_DREAD_REPLY || reply.result <= 0) {
+        _buf_unlock();
+        if (ret < 0)
+            return ret;
+        if (gh < sizeof(reply) || reply.msg_type != UDPFS_MSG_DREAD_REPLY)
+            return -EIO;
         return reply.result;
+    }
     memset(stat, 0, sizeof(iox_stat_t));
     stat->mode = reply.mode;
     stat->attr = reply.attr;
@@ -399,6 +438,7 @@ int udpfs_core_dread(int32_t handle, iox_stat_t *stat, char *name, int name_max)
     } else if (name_max > 0) {
         name[0] = '\0';
     }
+    _buf_unlock();
     return 1;
 }
 
@@ -411,11 +451,15 @@ int udpfs_core_getstat(const char *path, iox_stat_t *stat)
 
     if (!udprdma_is_connected(g_socket))
         return -EIO;
-    if ((ret = _path_data(path, &plen)) < 0)
+    _buf_lock();
+    if ((ret = _path_data(path, &plen)) < 0) {
+        _buf_unlock();
         return ret;
+    }
     req.msg_type = UDPFS_MSG_GETSTAT_REQ;
     req.reserved[0] = req.reserved[1] = req.reserved[2] = 0;
     ret = _call(&req, sizeof(req), g_path_buf, plen, NULL, 0, &reply, sizeof(reply), 0, &gh);
+    _buf_unlock();
     if (ret < 0)
         return ret;
     if (gh < sizeof(reply) || reply.msg_type != UDPFS_MSG_GETSTAT_REPLY)
@@ -464,8 +508,8 @@ int udpfs_core_bread(int32_t handle, uint64_t sector, void *buffer, uint32_t cou
         uint32_t id, n;
         udpfs_msg_result_reply_t res;
     } q[UDPRDMA_MAX_POSTED];
-    uint32_t issued = 0, done = 0, head = 0, nq = 0;
-    int err = 0;
+    uint32_t issued = 0, done = 0, head = 0, nq = 0, good = 0;
+    int err = 0, short_read = 0;
 
     if (!udprdma_is_connected(g_socket))
         return -EIO;
@@ -473,7 +517,7 @@ int udpfs_core_bread(int32_t handle, uint64_t sector, void *buffer, uint32_t cou
         return -EBADF;
 
     while (done < count) {
-        while (!err && nq < UDPRDMA_MAX_POSTED && issued < count) {
+        while (!err && !short_read && nq < UDPRDMA_MAX_POSTED && issued < count) {
             udpfs_msg_bread_req_t req;
             uint32_t k = (head + nq) % UDPRDMA_MAX_POSTED;
             uint32_t n = count - issued > UDPFS_MAX_SECTOR_READ ? UDPFS_MAX_SECTOR_READ : count - issued;
@@ -508,15 +552,24 @@ int udpfs_core_bread(int32_t handle, uint64_t sector, void *buffer, uint32_t cou
                 M_DEBUG("udpfs: bread failed: %d\n", r);
                 if (!err)
                     err = -EIO;
+            } else if (!err && !short_read) {
+                uint32_t got = (uint32_t)r / sector_size;
+                good += got < q[head].n ? got : q[head].n;
+                if ((uint32_t)r < q[head].n * sector_size) {
+                    /* Short (end of device): stop issuing; report what was read. */
+                    short_read = 1;
+                }
             }
             done += q[head].n;
             head = (head + 1) % UDPRDMA_MAX_POSTED;
             nq--;
         }
-        if (err && nq == 0)
+        if ((err || short_read) && nq == 0)
             break;
     }
-    return err ? err : (int)count;
+    if (err)
+        return err;
+    return short_read ? (good ? (int)good : -EIO) : (int)count;
 }
 
 /* BWRITE in <= 64 KiB messages (WRITE_DONE replies). */

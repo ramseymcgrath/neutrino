@@ -113,6 +113,11 @@ static void reset_transport(conn_t *c, uint32_t now)
     c->rx_seen = 0;
     c->rx_high = 0;
     c->ackq_n = 0;
+    c->holding = 0;
+    if (c->mut_cancel) {
+        c->mut_cancel = 0;
+        c->mut_busy = 0;
+    }
     for (i = 0; i < CONN_SLOTS; i++) {
         conn_slot_t *s = &c->slots[i];
         if (s->state == SLOT_ZOMBIE) {
@@ -147,7 +152,8 @@ static void fail_all(conn_t *c, int32_t err)
         }
     }
     c->mut_busy = 0;
-    c->pending_wake |= CONN_WAKE_ALL_SLOTS;
+    c->mut_cancel = 0;
+    c->pending_wake |= CONN_WAKE_ALL_SLOTS | CONN_WAKE_CONN;
 }
 
 static void adopt(conn_t *c, uint8_t epoch, uint16_t p, uint32_t ip, uint16_t port, int resumed,
@@ -187,6 +193,8 @@ static void begin_resume(conn_t *c, uint32_t now)
     c->hello_epoch = (uint8_t)(c->epoch + 1);
     c->resume_p = c->payload;
     c->resume_step = 0;
+    c->resume_rounds = 0;
+    c->holding = 0;
     c->hello_start_us = now;
     c->hello_next_us = now;
     c->hello_peer_done = 0;
@@ -335,6 +343,11 @@ static void rx_data(conn_t *c, void *rx, const uint8_t *h, uint32_t len, uint32_
         if (s != NULL || in_done(c, d.request_id)) {
             /* A late reply for a finished/canceled request: ACK, discard. */
             c->st.discarded++;
+            if (c->mut_cancel && d.request_id == c->mut_cancel_id && (d.flags & W2_FLAG_FIN)) {
+                c->mut_cancel = 0; /* the canceled mutating request is over */
+                c->mut_busy = 0;
+                c->pending_wake |= CONN_WAKE_CONN;
+            }
             accept_seq(c, &d, now);
         } else {
             c->st.unposted++; /* no posted buffer: drop un-ACKed */
@@ -528,8 +541,22 @@ static void rx_hello(conn_t *c, const uint8_t *h, uint32_t len, uint32_t ip, uin
             c->pending_wake |= CONN_WAKE_NET;
         }
     } else if (c->state == CONN_S_RESUMING) {
-        if (hh.epoch == c->hello_epoch && p == c->resume_p && ok_len)
-            adopt(c, hh.epoch, p, ip, port, hh.flags & W2_HELLO_FLAG_RESUMED, now);
+        if (hh.epoch != c->hello_epoch || p != c->resume_p || !ok_len)
+            goto out;
+        if (!(hh.flags & W2_HELLO_FLAG_RESUMED)) {
+            /* resumed = 0 for this epoch, even during the hold: lost. */
+            adopt(c, hh.epoch, p, ip, port, 0, now);
+        } else if (!c->holding) {
+            /* resumed = 1: hold the re-issue one interval, so a resumed = 0
+             * for the same epoch (a restarted server's first answer,
+             * reordered) still wins (R20 makes the server consistent). */
+            c->holding = 1;
+            c->hold_us = now + CONN_HELLO_INTERVAL_US;
+            c->hold_p = p;
+            c->hold_ip = ip;
+            c->hold_port = port;
+            c->pending_wake |= CONN_WAKE_NET;
+        }
     }
 out:
     leave(c);
@@ -621,13 +648,23 @@ static void build_data(conn_t *c, uint16_t seq, const conn_txpkt_t *p, txd_t *t)
     t->port = c->peer_port;
 }
 
-static uint16_t next_lower(uint16_t p)
+/* Unanswered resume: next probe size, cycling 1408 -> 1280 -> 1152 -> 1408
+ * (or the hint), so a long outage does not pin the session low. */
+static uint16_t next_cycle(const conn_t *c, uint16_t p)
 {
     int i;
-    for (i = 0; i < CONN_NPROBE; i++)
-        if (probe_sizes[i] < p)
-            return probe_sizes[i];
-    return p;
+    for (i = 0; i < c->nsizes; i++)
+        if (c->sizes[i] == p)
+            return c->sizes[(i + 1) % c->nsizes];
+    return c->sizes[0];
+}
+
+static void end_hello_round(conn_t *c, uint32_t now)
+{
+    c->hello_peer_done = 0;
+    c->hello_next_us = now + CONN_HELLO_INTERVAL_US;
+    if (c->state == CONN_S_RESUMING && c->resume_rounds < 255)
+        c->resume_rounds++;
 }
 
 /* Prepare the next due datagram in c->txhdr. Lock held. */
@@ -654,7 +691,7 @@ static int next_tx(conn_t *c, uint32_t now, txd_t *t)
         return 1;
     }
     /* 3. HELLO (probe or resume). */
-    if ((c->state == CONN_S_PROBING && !c->settling) || c->state == CONN_S_RESUMING) {
+    if ((c->state == CONN_S_PROBING && !c->settling) || (c->state == CONN_S_RESUMING && !c->holding)) {
         if (due(now, c->hello_next_us)) {
             w2_hello_t h;
             uint16_t p;
@@ -667,16 +704,16 @@ static int next_tx(conn_t *c, uint32_t now, txd_t *t)
                     c->sent_epoch[c->probes % 8] = c->hello_epoch;
                     c->sent_p[c->probes % 8] = p;
                     c->probes++;
-                } else {
-                    /* No answer for a long time: maybe the server came back
-                     * with a lower cap; step the payload down (same epoch). */
-                    if (tdiff(now, c->hello_start_us) >=
-                            (int32_t)((c->resume_step + 1) * CONN_REPROBE_US) &&
-                        next_lower(c->resume_p) != c->resume_p) {
-                        c->resume_p = next_lower(c->resume_p);
-                        c->resume_step++;
-                        c->st.reprobes++;
-                    }
+                } else if (tdiff(now, c->hello_start_us) >=
+                           (int32_t)((c->resume_step + 1) * CONN_REPROBE_US)) {
+                    /* No answer for 3 s: the server may have restarted with a
+                     * lower cap, or adopted a later probe epoch than we know
+                     * (slow settle): next payload, epoch + 1 (max + 8). */
+                    c->resume_step++;
+                    c->resume_p = next_cycle(c, c->resume_p);
+                    if ((uint8_t)(c->hello_epoch - c->epoch) < CONN_RESUME_MAX_ADVANCE)
+                        c->hello_epoch++;
+                    c->st.reprobes++;
                 }
             }
             p = c->state == CONN_S_PROBING ? c->sent_p[(c->probes - 1) % 8] : c->resume_p;
@@ -692,19 +729,21 @@ static int next_tx(conn_t *c, uint32_t now, txd_t *t)
             t->hlen = (uint32_t)w2_hello_encode(c->txhdr, &h);
             t->data = NULL;
             t->dlen = h.pad_len;
+            c->st.hellos_tx++;
             if (c->have_peer && c->hello_peer_done == 0) {
-                /* Resume: unicast to the data socket first, then the
-                 * discovery address (server may have restarted). */
+                /* Unicast to the data socket first. The discovery copy (for a
+                 * server restarted on another data port) only once the
+                 * unicast went unanswered for one interval. */
                 t->ip = c->peer_ip;
                 t->port = c->peer_port;
                 c->hello_peer_done = 1;
-            } else {
-                t->ip = c->disc_ip;
-                t->port = c->disc_port;
-                c->hello_peer_done = 0;
-                c->hello_next_us = now + CONN_HELLO_INTERVAL_US;
+                if (c->state == CONN_S_RESUMING && c->resume_rounds == 0)
+                    end_hello_round(c, now);
+                return 1;
             }
-            c->st.hellos_tx++;
+            t->ip = c->disc_ip;
+            t->port = c->disc_port;
+            end_hello_round(c, now);
             return 1;
         }
     }
@@ -796,7 +835,16 @@ static uint32_t run_timers(conn_t *c, uint32_t now)
         return wait;
     }
     if (c->state == CONN_S_RESUMING) {
-        CONSIDER(c->hello_next_us);
+        if (c->holding) {
+            if (due(now, c->hold_us)) {
+                /* No resumed = 0 within the hold: re-issue (R14d). */
+                adopt(c, c->hello_epoch, c->hold_p, c->hold_ip, c->hold_port, 1, now);
+                return 0;
+            }
+            CONSIDER(c->hold_us);
+        } else {
+            CONSIDER(c->hello_next_us);
+        }
         return wait;
     }
     if (c->state != CONN_S_UP)
@@ -1002,8 +1050,12 @@ int conn_cancel(conn_t *c, uint32_t id)
     }
     if (s->state == SLOT_ACTIVE) {
         done_add(c, id);
-        if (s->mutating)
-            c->mut_busy = 0;
+        if (s->mutating && s->sent) {
+            /* R13 still holds until the server is done with it: keep
+             * mut_busy until its reply is discarded or a reset. */
+            c->mut_cancel = 1;
+            c->mut_cancel_id = id;
+        }
     }
     s->tx_empty = 1;
     release(c, s);

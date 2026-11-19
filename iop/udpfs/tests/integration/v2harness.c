@@ -4,7 +4,7 @@
  * udpfsd/cmd/linkproxy. Driven by run.sh.
  *
  *   v2harness [opts] read PATH OUT    pipelined offset READs of the whole file
- *   v2harness [opts] write PATH       256 KiB in <= 64 KiB WRITEs, reopen, read back
+ *   v2harness [opts] write PATH [N]   N (256 KiB) bytes in <= 64 KiB WRITEs, reopen, read back
  * opts: --disc IP:PORT  --hint P  --depth N  --chunk BYTES
  *       --hook-at BYTES --hook-cmd CMD   run CMD once that many bytes are read
  *       --expect-lost                    read must fail with session loss
@@ -220,16 +220,20 @@ static int cmd_read(const char *path, const char *out)
     return 0;
 }
 
-static int cmd_write(const char *path)
+/* Write total bytes in <= 64 KiB WRITEs (hook after --hook-at bytes),
+ * reopen, read back, compare. Prints the WRITE count for the server's
+ * writes_applied check. */
+static int cmd_write(const char *path, uint32_t total)
 {
-    enum { TOTAL = 256 * 1024, CHUNK = 64 * 1024 };
-    static uint8_t src[TOTAL], back[TOTAL];
-    uint32_t i, seed = (uint32_t)time(NULL) * 2654435761u;
+    const uint32_t CHUNK = opt_chunk && opt_chunk <= 65536 ? opt_chunk : 65536; /* --chunk */
+    uint8_t *src = malloc(total), *back = malloc(total);
+    uint32_t i, seed = (uint32_t)time(NULL) * 2654435761u, writes = 0;
     uint64_t size = 0;
     int32_t h;
     int64_t got;
-    double secs;
-    for (i = 0; i < TOTAL; i++) {
+    double secs, t0;
+    int hooked = 0;
+    for (i = 0; i < total; i++) {
         seed = seed * 1103515245u + 12345u;
         src[i] = (uint8_t)(seed >> 16);
     }
@@ -238,38 +242,51 @@ static int cmd_write(const char *path)
         fprintf(stderr, "open for write: %d\n", h);
         return 1;
     }
-    for (i = 0; i < TOTAL; i += CHUNK) {
+    t0 = now_s();
+    for (i = 0; i < total; i += CHUNK) {
         uint8_t hdr[20] = {0}, rh[60];
-        uint32_t rhl = 0;
+        uint32_t rhl = 0, n = total - i < CHUNK ? total - i : CHUNK;
         int r;
         hdr[0] = MSG_WRITE_REQ;
         put32(hdr + 4, (uint32_t)h);
-        put32(hdr + 8, CHUNK);
+        put32(hdr + 8, n);
         put32(hdr + 12, i);
-        r = hc_call(&H, hdr, 20, src + i, CHUNK, NULL, 0, rh, sizeof(rh), 1, &rhl);
-        if (r < 0 || rhl < 8 || rh[0] != MSG_WRITE_DONE || (int32_t)get32(rh + 4) != CHUNK) {
+        r = hc_call(&H, hdr, 20, src + i, n, NULL, 0, rh, sizeof(rh), 1, &rhl);
+        if (r < 0 || rhl < 8 || rh[0] != MSG_WRITE_DONE || (int32_t)get32(rh + 4) != (int32_t)n) {
             fprintf(stderr, "write at %u: r=%d type 0x%02x result %d\n", i, r, rh[0], (int32_t)get32(rh + 4));
             return 1;
         }
+        writes++;
+        if (!hooked && opt_hook_cmd && i + n >= opt_hook_at) {
+            hooked = 1;
+            printf("hook at %u bytes written (%.2f s): %s\n", i + n, now_s() - t0, opt_hook_cmd);
+            fflush(stdout);
+            if (system(opt_hook_cmd) != 0)
+                fprintf(stderr, "hook command failed\n");
+        }
     }
-    printf("write: %u bytes in %u-byte WRITEs ok\n", TOTAL, CHUNK);
+    printf("write: %u bytes in %u WRITEs (<= %u B) ok, %.3f s\n", total, writes, CHUNK, now_s() - t0);
+    printf("writes=%u\n", writes);
     if (do_close(h) != 0) {
         fprintf(stderr, "close failed\n");
         return 1;
     }
     h = do_open(path, F_RDONLY, &size);
-    if (h < 0 || size != TOTAL) {
+    if (h < 0 || size != total) {
         fprintf(stderr, "reopen: handle %d size %llu\n", h, (unsigned long long)size);
         return 1;
     }
-    got = read_all(h, back, TOTAL, &secs);
+    opt_hook_cmd = NULL;
+    got = read_all(h, back, total, &secs);
     do_close(h);
     print_stats("write");
-    if (got != TOTAL || memcmp(src, back, TOTAL) != 0) {
+    if (got != (int64_t)total || memcmp(src, back, total) != 0) {
         fprintf(stderr, "read back mismatch (got %lld)\n", (long long)got);
         return 1;
     }
-    printf("write: read back %u bytes, identical\n", TOTAL);
+    printf("write: read back %u bytes, identical\n", total);
+    free(src);
+    free(back);
     return 0;
 }
 
@@ -318,6 +335,6 @@ int main(int argc, char **argv)
     if (!strcmp(argv[i], "read") && i + 2 < argc)
         return cmd_read(argv[i + 1], argv[i + 2]);
     if (!strcmp(argv[i], "write") && i + 1 < argc)
-        return cmd_write(argv[i + 1]);
+        return cmd_write(argv[i + 1], i + 2 < argc ? (uint32_t)strtoul(argv[i + 2], NULL, 0) : 256 * 1024);
     return 2;
 }

@@ -52,6 +52,7 @@ run() { echo "+ $*"; timeout 180 "$H" "$@"; }
 (cd "$UDPFSD" && go build -o "$BIN/udpfs2-client" ./cmd/udpfs2-client) || exit 1
 
 if [ "${ONLY:-}" != extra ]; then
+if [ "${ONLY:-}" != new ]; then
 echo "=== 1a. 32 MiB read, 64 KiB x depth 4, loopback"
 if run --disc 127.0.0.1:$SD read big.bin "$WORK/out1a" && check_sha loopback "$WORK/out1a"; then pass 1a; else fail 1a; fi
 
@@ -87,6 +88,50 @@ start_proxy -max-size 1300
 OUT=$(run --disc 127.0.0.1:$PD read big.bin "$WORK/out5"); RC=$?
 echo "$OUT"
 if [ $RC = 0 ] && check_sha probe "$WORK/out5" && echo "$OUT" | grep -Eq 'connected: .*payload (1280|1152)'; then pass 5; else fail 5; fi
+proxy_stats; stop_proxy
+
+fi # ONLY=new skips 1-5
+srv_stats() { kill -USR1 "$(cat "$WORK/server.pid")"; sleep 0.3; grep "udpfsd2 stats" "$WORK/server.log" | tail -1; }
+statval() { echo "$1" | sed -n "s/.* $2=\([0-9]*\).*/\1/p"; }
+udpctl() { echo "bash -c 'printf \"$1\" > /dev/udp/127.0.0.1/$CTL'"; }
+
+# down: 16 KiB WRITEs (12 packets, inside the 16-packet window) so the
+# request after the hook reaches the server whole while its reply is lost:
+# the re-issue must hit the dedupe ring. both: 64 KiB WRITEs, full outage.
+for dir in down both; do
+  if [ $dir = down ]; then CH=16384; TOT=$((2 * MIB)); else CH=65536; TOT=$((4 * MIB)); fi
+  echo "=== 6-$dir. WRITE stream $TOT B in $CH B WRITEs (WAN), blackhole 5 s ($dir) at 1 MiB"
+  "$WORK/server.sh"   # fresh counters
+  start_proxy $WAN
+  OUT=$(run --disc 127.0.0.1:$PD --chunk $CH --hook-at $((1 * MIB)) --hook-cmd "$(udpctl "blackhole 5000 $dir")" \
+    write ws-$dir.bin $TOT); RC=$?
+  echo "$OUT"
+  ST=$(srv_stats); echo "server: $ST"
+  W=$(echo "$OUT" | sed -n 's/^writes=//p'); DUPS=$(statval "$ST" write_dups); APPLIED=$(statval "$ST" writes_applied)
+  echo "client WRITEs $W, server writes_applied $APPLIED, write_dups $DUPS"
+  OK=1
+  [ $RC = 0 ] || OK=0
+  echo "$OUT" | grep -q 'resumes=[1-9]' || OK=0
+  [ "$APPLIED" = "$W" ] || OK=0          # every WRITE applied exactly once
+  if [ $dir = down ]; then [ "${DUPS:-0}" -gt 0 ] || OK=0; fi  # reply lost: re-issue hit the dedupe ring
+  if [ $OK = 1 ]; then pass 6-$dir; else fail 6-$dir; fi
+  proxy_stats; stop_proxy
+done
+
+echo "=== 7a. server restart + first HELLO_ACK dropped: must end in ESESSION, never re-issue"
+"$WORK/server.sh"
+start_proxy $WAN
+OUT=$(run --disc 127.0.0.1:$PD --expect-lost --hook-at $((4 * MIB)) \
+  --hook-cmd "$(udpctl "drophelloack 1"); $WORK/server.sh" read big.bin "$WORK/out7a"); RC=$?
+echo "$OUT"; grep "HELLO_ACK" "$WORK/proxy.log" | tail -2
+if [ $RC = 0 ] && echo "$OUT" | grep -q 'reissued=0' && grep -q "dropped a HELLO_ACK" "$WORK/proxy.log"; then pass 7a; else fail 7a; fi
+stop_proxy
+
+echo "=== 7b. server restart with a reordering link (-reorder 0.3): must end in ESESSION"
+start_proxy $WAN -reorder 0.3
+OUT=$(run --disc 127.0.0.1:$PD --expect-lost --hook-at $((4 * MIB)) --hook-cmd "$WORK/server.sh" read big.bin "$WORK/out7b"); RC=$?
+echo "$OUT"
+if [ $RC = 0 ] && echo "$OUT" | grep -q 'reissued=0'; then pass 7b; else fail 7b; fi
 proxy_stats; stop_proxy
 
 fi # ONLY
