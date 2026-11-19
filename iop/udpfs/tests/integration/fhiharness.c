@@ -411,6 +411,9 @@ static int cmd_random(const char *path, const char *refpath)
     rp_invalidate_file(&RP, h);
     do_close(h);
     print_stats("random", now_s() - t0);
+    free(ref);
+    free(buf);
+    free(wbuf);
     return bad || violations || arm_errors;
 }
 
@@ -493,5 +496,6 @@ int main(int argc, char **argv)
     /* After the worker stopped, every prefetch it left in flight is still
      * armed (not completed early). */
     printf("exit: %u prefetches still in flight, violations %llu\n", RP.nfill, (unsigned long long)violations);
+    /* ring stays allocated: the transport may still own fills in it */
     return rc;
 }
