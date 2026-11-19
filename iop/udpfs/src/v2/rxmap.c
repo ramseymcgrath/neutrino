@@ -45,11 +45,25 @@ int rxmap_mark(rxmap_t *m, uint16_t seq)
         return 0;
     bit_set(m, seq);
     m->received++;
-    /* Advance cum over the in-order run. */
-    for (n = (uint16_t)((m->cum + 1) & SEQ_MASK); bit_get(m, n); n = (uint16_t)((n + 1) & SEQ_MASK)) {
+    /* Advance cum over the in-order run, a whole word at a time where the
+     * run is 32-aligned and full, so closing a 1023-packet hole costs at
+     * most ~31 + 31 bit steps and 32 word steps. */
+    n = (uint16_t)((m->cum + 1) & SEQ_MASK);
+    for (;;) {
+        uint32_t *w = &m->bits[(n & (WIN_MAX - 1)) >> 5];
+        if ((n & 31) == 0 && *w == 0xFFFFFFFFu) {
+            *w = 0;
+            m->received -= 32;
+            m->cum = (uint16_t)((n + 31) & SEQ_MASK);
+            n = (uint16_t)((n + 32) & SEQ_MASK);
+            continue;
+        }
+        if (!bit_get(m, n))
+            break;
         bit_clr(m, n);
         m->received--;
         m->cum = n;
+        n = (uint16_t)((n + 1) & SEQ_MASK);
     }
     return 1;
 }

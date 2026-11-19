@@ -66,7 +66,8 @@ typedef struct {
 } w2_data_t;
 
 typedef struct {
-    uint16_t seq;     /* trigger seq (R9), base header */
+    uint16_t seq;     /* trigger seq (R9), base header; senders ignore 0
+                         (no DATA yet, or a wrapped seq 0 still pending) */
     uint16_t cum;
     uint16_t rwnd;
     uint32_t sack_lo; /* bit i = seq cum+1+i received, i 0..31 */

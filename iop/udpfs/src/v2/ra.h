@@ -27,8 +27,22 @@
  * the write is outstanding. Invalidate the whole file (lsn 0, nsect
  * 0xFFFFFFFF) when a handle (fid) is closed or reopened: fids are reused.
  *
- * Not thread-safe: the caller serializes all calls (e.g. one thread, or a
- * lock). memcpy in ra_lookup copies up to nsect*2048 bytes.
+ * Fill buffer lifetime: call ra_fill_done only once the transport can no
+ * longer write into the slot buffer, i.e. the reply has completed, or the
+ * posted reply buffer has been cancelled/unposted (failed, cancelled,
+ * timed-out request, lost session). Calling it earlier frees the slot for
+ * reuse while late or retransmitted DATA could still land in it.
+ *
+ * Execution context: thread context only. Never call ra from _ist or
+ * interrupt context; an RX completion must defer ra_fill_done to a thread.
+ * Not thread-safe: the caller serializes all calls (one thread, or a
+ * lock). If a lock is used it is held across the ra_lookup memcpy (up to
+ * nsect*2048 bytes), which matters for priority inversion between the
+ * threads that share it (e.g. priorities 6, 7, 8): keep lookups short or
+ * copy outside the lock.
+ *
+ * A whole-file invalidate (nsect 0xFFFFFFFF) also forgets the fid's
+ * stream state.
  */
 #ifndef UDPFS_V2_RA_H
 #define UDPFS_V2_RA_H
@@ -38,9 +52,8 @@
 #define RA_SECTOR_SIZE  2048u
 #define RA_SECTOR_SHIFT 11
 
-#ifndef RA_MAX_SLOTS
+/* Fixed (no -D override) so struct ra has one layout in every TU. */
 #define RA_MAX_SLOTS 32
-#endif
 #define RA_MAX_STREAMS 4
 #define RA_MAX_SLOT_BYTES (1024u * 1024u)
 
@@ -114,7 +127,8 @@ void *ra_fill_begin(ra_t *ra, const ra_req_t *req);
  * invalidated meanwhile; ok == 0 frees it. */
 void ra_fill_done(ra_t *ra, const ra_req_t *req, int ok);
 
-/* Drop every cached sector of fid in [lsn, lsn+nsect) (saturating). */
+/* Drop every cached sector of fid in [lsn, lsn+nsect) (saturating);
+ * nsect 0xFFFFFFFF also clears fid's stream state. */
 void ra_invalidate(ra_t *ra, uint32_t fid, uint32_t lsn, uint32_t nsect);
 
 #endif

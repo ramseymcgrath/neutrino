@@ -249,6 +249,11 @@ static void test_ra_invalidate(void)
     ra_invalidate(&ra, 1, 0, 0xFFFFFFFFu);         /* whole file */
     CHECK_EQ(ra_lookup(&ra, 1, 48, 16, dst), 0);
     CHECK_EQ(ra_lookup(&ra, 1, 64, 16, dst), 0);
+    /* ... and its stream is forgotten: continuing at 16 starts a new one */
+    CHECK_EQ(ra_on_read(&ra, 1, 16, 8, req, 4), 0);
+    CHECK(ra_on_read(&ra, 1, 24, 8, req, 4) >= 1);
+    for (k = 0; k < 4; k++)
+        ra_fill_done(&ra, &req[k], 0);
 
     /* Invalidate while a fill is in flight: the fill is dropped. */
     setup();

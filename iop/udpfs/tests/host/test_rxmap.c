@@ -181,6 +181,33 @@ static void test_rxmap_full_window(void)
     CHECK_EQ(m.received, 0);
 }
 
+/* Closing a 1023-packet hole at every alignment (word-skip path). */
+static void test_rxmap_close_big_hole(void)
+{
+    rxmap_t m;
+    uint16_t cum;
+    uint32_t lo, hi, first, s;
+    for (first = 0; first < 4096; first += 37) {
+        uint16_t f = (uint16_t)first;
+        rxmap_init(&m, f, 1024);
+        for (s = 1; s < 1024; s++)
+            CHECK_EQ(rxmap_mark(&m, (uint16_t)((f + s) & 0xFFF)), 1);
+        CHECK_EQ(m.received, 1023);
+        CHECK_EQ(rxmap_mark(&m, f), 1);
+        rxmap_ack(&m, &cum, &lo, &hi);
+        CHECK_EQ(cum, (f + 1023) & 0xFFF);
+        CHECK_EQ(lo | hi, 0);
+        CHECK_EQ(m.received, 0);
+        for (s = 0; s < 32; s++)
+            CHECK_EQ(m.bits[s], 0);
+        /* next lap still works */
+        CHECK_EQ(rxmap_mark(&m, (uint16_t)((f + 1025) & 0xFFF)), 1);
+        CHECK_EQ(rxmap_mark(&m, (uint16_t)((f + 1024) & 0xFFF)), 1);
+        rxmap_ack(&m, &cum, &lo, &hi);
+        CHECK_EQ(cum, (f + 1025) & 0xFFF);
+    }
+}
+
 /* Randomized check against a direct model of rxmap.go (bool per seq). */
 static void test_rxmap_model(void)
 {
@@ -244,6 +271,7 @@ int main(void)
     RUN(test_rxmap_wrap);
     RUN(test_rxmap_window);
     RUN(test_rxmap_full_window);
+    RUN(test_rxmap_close_big_hole);
     RUN(test_rxmap_model);
     return DONE("test_rxmap");
 }

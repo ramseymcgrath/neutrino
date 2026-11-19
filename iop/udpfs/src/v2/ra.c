@@ -301,6 +301,12 @@ void ra_invalidate(ra_t *ra, uint32_t fid, uint32_t lsn, uint32_t nsect)
     uint32_t i, end;
     if (ra->nslots == 0 || nsect == 0)
         return;
+    if (nsect == NONE) {
+        /* Whole file (close/reopen): its streams are gone too. */
+        for (i = 0; i < RA_MAX_STREAMS; i++)
+            if (ra->stream[i].fid == fid)
+                memset(&ra->stream[i], 0, sizeof(ra->stream[i]));
+    }
     end = sat_add(lsn, nsect);
     for (i = 0; i < ra->nslots; i++) {
         ra_slot_t *s = &ra->slot[i];
