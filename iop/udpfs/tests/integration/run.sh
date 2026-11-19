@@ -200,6 +200,19 @@ cat "$WORK/f11d.log"
 if [ $RC = 0 ] && fcheck blackhole "$WORK/f11d" "$WORK/f11d.log" && grep -q 'resumes [1-9]' "$WORK/f11d.log" && \
    grep -q 'sessions_lost 0' "$WORK/f11d.log"; then pass 11d; else fail 11d; fi
 proxy_stats; stop_proxy
+
+echo "=== 11e. slot pressure: 12 of 16 transport slots held; reads + writes must wait for slots, not fail"
+cp "$ROOT/rw.bin" "$WORK/rw.ref"
+frun --disc 127.0.0.1:$SD $RAOPT --hold 12 --ops 5000 --seed 4 random rw.bin "$WORK/rw.ref" > "$WORK/f11e.log" 2>&1; RC=$?
+cat "$WORK/f11e.log"
+if [ $RC = 0 ] && grep -qE 'direct_slot_waits [1-9]' "$WORK/f11e.log" && grep -qE 'call_slot_waits [1-9]' "$WORK/f11e.log"; then
+  pass 11e-loopback; else fail 11e-loopback; fi
+cp "$ROOT/rw.bin" "$WORK/rw.ref"
+start_proxy $WAN
+FT=900 frun --disc 127.0.0.1:$PD $RAOPT --hold 12 --ops 300 --seed 5 random rw.bin "$WORK/rw.ref" > "$WORK/f11e2.log" 2>&1; RC=$?
+cat "$WORK/f11e2.log"
+if [ $RC = 0 ]; then pass 11e-wan; else fail 11e-wan; fi
+stop_proxy
 fi # fhi
 
 if [ "${EXTRA:-0}" = 1 ] || [ "${ONLY:-}" = extra ]; then

@@ -62,6 +62,20 @@ int udprdma_post_recv(udprdma_socket_t *s, uint32_t *request_id, void *buf, uint
                       void *app_hdr, uint32_t app_hdr_size);
 
 /*
+ * As udprdma_post_recv, but while every request slot is busy (prefetches,
+ * zombies awaiting ACKs) wait for one to free, at most timeout_ms (0 =
+ * forever); then UDPRDMA_ERR_NOBUF.
+ */
+int udprdma_post_recv_wait(udprdma_socket_t *s, uint32_t *request_id, void *buf, uint32_t size,
+                           void *app_hdr, uint32_t app_hdr_size, uint32_t timeout_ms);
+
+/*
+ * Wait until bit is set in event flag ef (not cleared), at most timeout_ms
+ * (0 = forever): UDPRDMA_OK or UDPRDMA_ERR_TIMEOUT. Thread context.
+ */
+int udprdma_wait_bit(int ef, uint32_t bit, uint32_t timeout_ms);
+
+/*
  * Queue the request message: app_hdr (<= 60 bytes, multiple of 4; copied)
  * and data (not copied: keep it until udprdma_wait_recv returns). Does not
  * block. UDPRDMA_ERR_BUSY if UDPRDMA_F_MUTATING while another mutating
@@ -83,7 +97,8 @@ int udprdma_wait_recv(udprdma_socket_t *s, uint32_t request_id, uint32_t timeout
  * more and its data is no longer read. */
 int udprdma_cancel_recv(udprdma_socket_t *s, uint32_t request_id);
 
-/* post + send + wait (forever); mutating requests are serialized (R13). */
+/* post (waiting for a free slot) + send + wait, all forever; mutating
+ * requests are serialized (R13). */
 int udprdma_call(udprdma_socket_t *s, const void *app_hdr, uint32_t app_hdr_size,
                  const void *data, uint32_t data_size, void *rbuf, uint32_t rbuf_size,
                  void *reply_hdr, uint32_t reply_hdr_size, uint32_t flags, uint32_t *reply_hdr_len);

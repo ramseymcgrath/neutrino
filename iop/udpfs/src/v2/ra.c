@@ -338,16 +338,19 @@ int ra_probe(ra_t *ra, uint32_t fid, uint32_t lsn, uint32_t nsect, int *slot)
 
 int ra_refill(ra_t *ra, ra_req_t *out, int max_out)
 {
+    ra_stream_t *newest = NULL;
     uint32_t j;
-    int k = 0;
-    if (ra->nslots == 0 || out == NULL)
+    if (ra->nslots == 0 || out == NULL || max_out <= 0)
         return 0;
-    for (j = 0; j < RA_MAX_STREAMS && k < max_out; j++) {
+    /* Only the most recently read live stream: one abandoned by a seek is
+     * not topped up any more (ra_on_read still serves a stream that is
+     * read again). */
+    for (j = 0; j < RA_MAX_STREAMS; j++) {
         ra_stream_t *st = &ra->stream[j];
-        if (live(ra, st))
-            k += prefetch(ra, st, out + k, max_out - k);
+        if (live(ra, st) && (newest == NULL || (int32_t)(st->stamp - newest->stamp) > 0))
+            newest = st;
     }
-    return k;
+    return newest ? prefetch(ra, newest, out, max_out) : 0;
 }
 
 void ra_fill_abort(ra_t *ra, const ra_req_t *req)

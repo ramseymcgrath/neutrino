@@ -431,9 +431,10 @@ static void ack_one(conn_t *c, uint16_t seq, uint32_t *newest, int *have, int *n
     }
     s = &c->slots[p->slot];
     if (s->tx_unacked && --s->tx_unacked == 0) {
-        if (s->state == SLOT_ZOMBIE)
+        if (s->state == SLOT_ZOMBIE) {
             s->state = SLOT_FREE;
-        else
+            c->pending_wake |= CONN_WAKE_CONN; /* a slot freed (Task 11) */
+        } else
             c->pending_wake |= CONN_WAKE_SLOT(p->slot);
     }
 }
@@ -1023,8 +1024,8 @@ static void release(conn_t *c, conn_slot_t *s)
         s->tx_pending = 0;
     } else {
         s->state = SLOT_FREE;
+        c->pending_wake |= CONN_WAKE_CONN; /* a slot freed (Task 11) */
     }
-    (void)c;
 }
 
 int conn_take(conn_t *c, uint32_t id, uint32_t *rhdr_len)

@@ -4,9 +4,9 @@
  *
  * Demand read of whole 2048-byte sectors:
  *   1. ra_probe under the lock. RA_HIT: copy from the ring.
- *      RA_PENDING: the range is in flight; wait for that fill's reply
- *      (lock released), complete the fill if this thread collected the
- *      reply, probe again. Never fetches an in-flight range twice.
+ *      RA_PENDING: the range is in flight; wait for the worker's
+ *      fill-completed signal (lock released), probe again. Never fetches
+ *      an in-flight range twice, never waits on a prefetch's transport id.
  *      RA_MISS: read directly into the caller's buffer (pipelined BREADs,
  *      lock released).
  *   2. ra_on_read feeds the stream detector and issues the new prefetches
@@ -14,8 +14,12 @@
  *      demand reads and the one mutating request always find a transport
  *      slot ("demand jumps the queue": prefetch never takes the last
  *      slots, and a demand read never waits behind prefetch issuing).
- * The worker (prefetch thread) collects the oldest fill, completes it and
- * tops the stream windows up (ra_refill).
+ * The worker (prefetch thread) is the only collector of prefetch replies:
+ * it waits on the oldest fill, completes it (also when the transport says
+ * the id is gone or failed: no buffer is owned any more), signals
+ * fill_gen and tops the newest stream's window up (ra_refill).
+ * Transport slots: prefetch never waits for one (it gives up the request);
+ * direct reads wait for a free slot within the read limit.
  *
  * Read limit: a demand read gives up after rlim_ms (RP_ERLIM); its own
  * direct requests are cancelled, in-flight prefetches stay with the
@@ -105,6 +109,8 @@ static void fill_complete(rp_t *rp, rp_fill_t *f, int r, uint32_t rhl)
         rp->st.pf_fail++;
     f->used = 0;
     rp->nfill--;
+    rp->fill_gen++;
+    rp->ops.fill_signal(rp->ops.ctx);
 }
 
 /* Lock held. Issue k requests from ra; returns the number issued. A
@@ -116,12 +122,20 @@ static int issue_all(rp_t *rp, ra_req_t *req, int k)
         rp_fill_t *f = &rp->fill[req[i].slot];
         uint8_t hdr[16];
         uint32_t len = req[i].nsect * RA_SECTOR_SIZE;
+        uint32_t fsect = rp->ops.file_sect ? rp->ops.file_sect(rp->ops.ctx, req[i].fid) : 0;
         uint8_t *buf = (uint8_t *)ra_fill_begin(&rp->ra, &req[i]);
         if (buf == NULL || f->used)
             break;
+        if (fsect && req[i].lsn >= fsect) {
+            /* Past end of file: never sent. The failed fill stops this
+             * stream's prefetch here (ra pf_limit). */
+            ra_fill_done(&rp->ra, &req[i], 0);
+            rp->st.pf_clipped++;
+            continue;
+        }
         f->req = req[i];
         mark(rp, f, 1);
-        if (rp->ops.post(rp->ops.ctx, buf, len, f->res, sizeof(f->res), &f->id) != 0) {
+        if (rp->ops.post(rp->ops.ctx, buf, len, f->res, sizeof(f->res), &f->id, 0) != 0) {
             mark(rp, f, 0);
             break;
         }
@@ -147,6 +161,8 @@ static int issue_all(rp_t *rp, ra_req_t *req, int k)
 static int budget(const rp_t *rp)
 {
     uint32_t b = rp->nfill < rp->pf_max ? rp->pf_max - rp->nfill : 0;
+    if (rp->slot_waiters)
+        return 0; /* a demand read waits for a transport slot: it goes first */
     return b > ISSUE_MAX ? ISSUE_MAX : (int)b;
 }
 
@@ -158,7 +174,7 @@ static int after_read(rp_t *rp, uint32_t fid, uint32_t lsn, uint32_t nsect)
     return k > 0 ? issue_all(rp, req, k) : 0;
 }
 
-/* Lock held: top up live stream windows. */
+/* Lock held: top up the newest live stream's window. */
 static int refill(rp_t *rp)
 {
     ra_req_t req[ISSUE_MAX];
@@ -166,23 +182,75 @@ static int refill(rp_t *rp)
     return k > 0 ? issue_all(rp, req, k) : 0;
 }
 
-/* Wait for id within the read limit counted from t0 (lock not held). */
+/* Time left of the read limit started at t0: RP_WAIT_FOREVER without a
+ * limit, 0 when it is used up. */
+static uint32_t remaining(rp_t *rp, uint32_t t0)
+{
+    uint32_t el;
+    if (!rp->rlim_ms)
+        return RP_WAIT_FOREVER;
+    el = rp->ops.now_ms(rp->ops.ctx) - t0;
+    return el >= rp->rlim_ms ? 0 : rp->rlim_ms - el;
+}
+
+static uint32_t slice_of(uint32_t left)
+{
+    return left < WAIT_SLICE_MS ? left : WAIT_SLICE_MS;
+}
+
+/* Wait for a direct request's reply within the read limit (lock not held). */
 static int wait_rlim(rp_t *rp, uint32_t id, uint32_t t0, uint32_t *rhl)
 {
     for (;;) {
-        uint32_t slice = WAIT_SLICE_MS;
+        uint32_t left = remaining(rp, t0);
         int r;
-        if (rp->rlim_ms) {
-            uint32_t el = rp->ops.now_ms(rp->ops.ctx) - t0;
-            if (el >= rp->rlim_ms)
-                return RP_ETIMEDOUT;
-            if (rp->rlim_ms - el < slice)
-                slice = rp->rlim_ms - el;
-        }
-        r = rp->ops.wait(rp->ops.ctx, id, slice, rhl);
+        if (left == 0)
+            return RP_ETIMEDOUT;
+        r = rp->ops.wait(rp->ops.ctx, id, slice_of(left), rhl);
         if (r != RP_ETIMEDOUT)
             return r;
     }
+}
+
+/* Post a direct request, waiting for a free transport slot within the read
+ * limit: 0, RP_ETIMEDOUT (limit reached), or another error. */
+static int post_rlim(rp_t *rp, void *buf, uint32_t cap, void *rhdr, uint32_t rhcap, uint32_t *id, uint32_t t0)
+{
+    int r = rp->ops.post(rp->ops.ctx, buf, cap, rhdr, rhcap, id, 0);
+    if (r != RP_ENOBUF)
+        return r;
+    rp->ops.lock(rp->ops.ctx);
+    rp->st.direct_slot_waits++;
+    rp->slot_waiters++; /* no new prefetches until this read has its slot */
+    rp->ops.unlock(rp->ops.ctx);
+    for (;;) {
+        uint32_t left = remaining(rp, t0);
+        if (left == 0) {
+            r = RP_ETIMEDOUT;
+            break;
+        }
+        r = rp->ops.post(rp->ops.ctx, buf, cap, rhdr, rhcap, id, slice_of(left));
+        if (r != RP_ENOBUF)
+            break;
+    }
+    rp->ops.lock(rp->ops.ctx);
+    rp->slot_waiters--;
+    rp->ops.unlock(rp->ops.ctx);
+    return r;
+}
+
+/* Lock held on entry and exit: wait (lock released) for the next fill
+ * completion. RP_ETIMEDOUT only when the read limit is used up; 0 means
+ * probe again (a fill completed, or a wait slice ended). */
+static int wait_fill(rp_t *rp, uint32_t t0)
+{
+    uint32_t seen = rp->fill_gen, left = remaining(rp, t0);
+    if (left == 0)
+        return RP_ETIMEDOUT;
+    rp->ops.unlock(rp->ops.ctx);
+    rp->ops.fill_wait(rp->ops.ctx, &rp->fill_gen, seen, slice_of(left));
+    rp->ops.lock(rp->ops.ctx);
+    return 0;
 }
 
 /*
@@ -207,8 +275,9 @@ static int direct(rp_t *rp, int32_t handle, uint32_t sector, uint8_t *buf, uint3
             uint32_t k = (head + nout) % RP_DIRECT_DEPTH;
             uint32_t n = count - next < chunk ? count - next : chunk;
             uint8_t hdr[16];
-            if (rp->ops.post(rp->ops.ctx, buf + next * 512u, n * 512u, q[k].res, sizeof(q[k].res), &q[k].id) != 0) {
-                err = RP_EIO;
+            int pr = post_rlim(rp, buf + next * 512u, n * 512u, q[k].res, sizeof(q[k].res), &q[k].id, t0);
+            if (pr != 0) {
+                err = pr == RP_ETIMEDOUT ? RP_ERLIM : RP_EIO;
                 break;
             }
             bread_hdr(hdr, handle, sector + next, n);
@@ -265,9 +334,7 @@ int rp_read(rp_t *rp, int32_t handle, uint32_t sector, void *buf, uint32_t count
     rp->ops.lock(rp->ops.ctx);
     rp->st.ring_reads++;
     for (;;) {
-        int slot = -1, p = ra_probe(&rp->ra, fid, lsn, nsect, &slot);
-        rp_fill_t *f;
-        uint32_t id, rhl = 0;
+        int p = ra_probe(&rp->ra, fid, lsn, nsect, NULL);
         if (p == RA_HIT) {
             ra_lookup(&rp->ra, fid, lsn, nsect, buf);
             if (waited)
@@ -281,32 +348,19 @@ int rp_read(rp_t *rp, int32_t handle, uint32_t sector, void *buf, uint32_t count
         }
         if (p != RA_PENDING)
             break;
-        /* In flight: wait for that fill rather than fetch it again. */
-        f = &rp->fill[slot];
-        id = f->id;
+        /* In flight: the worker collects it; wait for its completion
+         * signal rather than fetch it again. */
         waited = 1;
         rp->st.pending_waits++;
-        rp->ops.unlock(rp->ops.ctx);
-        r = wait_rlim(rp, id, t0, &rhl);
-        rp->ops.lock(rp->ops.ctx);
-        if (r == RP_ETIMEDOUT) {
-            rp->st.rlim_fail++;
+        if (wait_fill(rp, t0) == RP_ETIMEDOUT) {
             rp->ops.unlock(rp->ops.ctx);
             r = RP_ERLIM;
             goto out;
-        }
-        /* RP_EGONE: the worker collected and completed it. Otherwise this
-         * thread took the reply and owns the completion. */
-        if (r != RP_EGONE && f->used && f->id == id) {
-            fill_complete(rp, f, r, rhl);
-            rp->st.taken_by_demand++;
         }
     }
     rp->ops.unlock(rp->ops.ctx);
     r = direct(rp, handle, sector, (uint8_t *)buf, count, t0);
     rp->st.direct++;
-    if (r == RP_ERLIM)
-        rp->st.rlim_fail++;
     if (r > 0) {
         rp->ops.lock(rp->ops.ctx);
         kick = after_read(rp, fid, lsn, (uint32_t)r >> 2);
@@ -315,6 +369,8 @@ int rp_read(rp_t *rp, int32_t handle, uint32_t sector, void *buf, uint32_t count
 out:
     if (kick)
         rp->ops.kick(rp->ops.ctx);
+    if (r == RP_ERLIM)
+        rp->st.rlim_fail++;
     if (r < 0)
         rp->st.errors++;
     el = rp->ops.now_ms(rp->ops.ctx) - t0;
@@ -329,10 +385,12 @@ int rp_write(rp_t *rp, int32_t handle, uint32_t sector, const void *buf, uint32_
     int r;
     rp->ops.lock(rp->ops.ctx);
     ra_invalidate(&rp->ra, (uint32_t)handle, lo, hi - lo); /* issue */
+    rp->slot_waiters++; /* no new prefetches while the write may need a slot */
     rp->ops.unlock(rp->ops.ctx);
     r = rp->ops.bwrite(rp->ops.ctx, handle, sector, buf, count);
     rp->ops.lock(rp->ops.ctx);
     ra_invalidate(&rp->ra, (uint32_t)handle, lo, hi - lo); /* reply (required, ra.h) */
+    rp->slot_waiters--;
     rp->st.writes++;
     rp->ops.unlock(rp->ops.ctx);
     return r;
@@ -369,9 +427,14 @@ void rp_worker_step(rp_t *rp, uint32_t wait_ms)
 
     r = rp->ops.wait(rp->ops.ctx, id, wait_ms, &rhl);
     if (r == RP_ETIMEDOUT)
-        return;
+        return; /* blocked wait_ms */
+    /* A reply, an error, or RP_EGONE (the transport no longer knows the
+     * id, so nothing writes its buffer): complete it either way, so this
+     * step made progress and the next one waits on another fill. */
     rp->ops.lock(rp->ops.ctx);
-    if (r != RP_EGONE && oldest->used && oldest->id == id)
+    if (r == RP_EGONE)
+        rp->st.worker_gone++;
+    if (oldest->used && oldest->id == id)
         fill_complete(rp, oldest, r, rhl);
     refill(rp);
     rp->ops.unlock(rp->ops.ctx);

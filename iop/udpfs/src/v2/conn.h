@@ -34,7 +34,7 @@
 #endif
 #define CONN_TX_WIN      16 /* sender window, packets (power of 2) */
 #define CONN_ACKQ        32 /* queued immediate ACKs (one per arrival) */
-#define CONN_DONE_IDS    16 /* recently finished/canceled request ids */
+#define CONN_DONE_IDS    32 /* recently finished/canceled request ids (>= 2 x CONN_SLOTS) */
 #define CONN_MAX_HDR     60 /* app header bytes */
 #define CONN_MAX_PROBE   1408
 #define CONN_NPROBE      3
@@ -66,7 +66,7 @@
 
 /* Wake bits passed to ops.wake. */
 #define CONN_WAKE_NET  (1u << 0) /* network thread has work (or new timer) */
-#define CONN_WAKE_CONN (1u << 1) /* connection state changed */
+#define CONN_WAKE_CONN (1u << 1) /* connection state changed, or a slot freed */
 #define CONN_WAKE_SLOT(i) (1u << (8 + (i)))
 #define CONN_WAKE_ALL_SLOTS (((1u << CONN_SLOTS) - 1) << 8)
 

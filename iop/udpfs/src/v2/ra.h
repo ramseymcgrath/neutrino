@@ -49,7 +49,8 @@
  * range is already in flight (RA_PENDING: wait for that fill instead of
  * fetching it twice). ra_refill tops up the windows of live streams after
  * fills complete (requests that ra_on_read could not issue because the
- * caller passed a small max_out). ra_fill_abort releases a request that
+ * caller passed a small max_out; only the newest stream, so one abandoned
+ * by a seek is not topped up). ra_fill_abort releases a request that
  * was never sent (no transport buffer free) without the end-of-file stop
  * that ra_fill_done(.., 0) applies.
  *
@@ -153,8 +154,9 @@ void ra_fill_done(ra_t *ra, const ra_req_t *req, int ok);
  * the in-flight slot covering the lowest such sector), else RA_MISS. */
 int ra_probe(ra_t *ra, uint32_t fid, uint32_t lsn, uint32_t nsect, int *slot);
 
-/* Top up the windows of live streams (as ra_on_read would, without a
- * read). Returns the number of requests written to out (0..max_out). */
+/* Top up the window of the most recently read live stream (as ra_on_read
+ * would, without a read). Returns the number of requests written to out
+ * (0..max_out). */
 int ra_refill(ra_t *ra, ra_req_t *out, int max_out);
 
 /* req was never issued: free its slot (no prefetch stop, not a failure). */

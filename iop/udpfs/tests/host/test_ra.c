@@ -580,6 +580,30 @@ static void test_ra_window_refill(void)
     CHECK_EQ(ra_refill(&ra, req, 16), 0);
 }
 
+/* Fix round 1: refill tops up only the most recently read stream. */
+static void test_ra_refill_newest(void)
+{
+    ra_req_t req[16];
+    int k, i;
+    setup();
+    CHECK_EQ(ra_lookup(&ra, 1, 0, 8, dst), 0);
+    CHECK_EQ(ra_on_read(&ra, 1, 0, 8, req, 0), 0);
+    CHECK_EQ(ra_on_read(&ra, 1, 8, 8, req, 0), 0); /* stream 1 live, window empty */
+    CHECK_EQ(ra_on_read(&ra, 2, 0, 8, req, 0), 0);
+    CHECK_EQ(ra_on_read(&ra, 2, 8, 8, req, 0), 0); /* stream 2 newer */
+    k = ra_refill(&ra, req, 16);
+    CHECK(k > 0);
+    for (i = 0; i < k; i++) {
+        CHECK_EQ(req[i].fid, 2);
+        CHECK(ra_fill_begin(&ra, &req[i]) != NULL);
+        ra_fill_done(&ra, &req[i], 1);
+    }
+    CHECK_EQ(ra_on_read(&ra, 1, 16, 8, req, 0), 0); /* stream 1 read again: now newest */
+    k = ra_refill(&ra, req, 16);
+    for (i = 0; i < k; i++)
+        CHECK_EQ(req[i].fid, 1);
+}
+
 int main(void)
 {
     RUN(test_ra_init);
@@ -592,5 +616,6 @@ int main(void)
     RUN(test_ra_reference_10k);
     RUN(test_ra_probe_pending);
     RUN(test_ra_window_refill);
+    RUN(test_ra_refill_newest);
     return DONE("test_ra");
 }

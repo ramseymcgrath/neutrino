@@ -26,6 +26,12 @@ static struct
     uint8_t hdr[16];
 } R[MAXREQ];
 static uint32_t next_id = 1, posted_max, nposted;
+static uint32_t slot_limit = MAXREQ; /* transport request slots */
+static int in_worker;                /* the prefetch thread is running */
+static uint32_t demand_waits_on_fill; /* must stay 0: only the worker collects fills */
+static uint32_t file_sect_known;      /* ops.file_sect answer (0 = unknown) */
+static rp_t rp;
+static void worker_once(void);
 
 static void disk_fill(uint32_t seed)
 {
@@ -45,10 +51,21 @@ static int find(uint32_t id)
     return -1;
 }
 
-static int f_post(void *ctx, void *buf, uint32_t cap, void *rhdr, uint32_t rhcap, uint32_t *id)
+static int f_post(void *ctx, void *buf, uint32_t cap, void *rhdr, uint32_t rhcap, uint32_t *id, uint32_t wait_ms)
 {
     int i;
     (void)ctx;
+    while (nposted >= slot_limit) {
+        uint32_t before = nposted;
+        if (wait_ms == 0)
+            return RP_ENOBUF;
+        if (blackhole || !rp.nfill) { /* nothing will free a slot */
+            fake_now += wait_ms == RP_WAIT_FOREVER ? 1000 : wait_ms;
+            return RP_ENOBUF;
+        }
+        worker_once(); /* "time passes": the worker completes a fill */
+        CHECK(nposted < before);
+    }
     for (i = 0; i < MAXREQ; i++)
         if (!R[i].used)
             break;
@@ -109,6 +126,8 @@ static int f_wait(void *ctx, uint32_t id, uint32_t timeout_ms, uint32_t *rhl)
     (void)ctx;
     if (i < 0)
         return RP_EGONE;
+    if (!in_worker && R[i].buf >= ring_base && R[i].buf < ring_base + ring_len)
+        demand_waits_on_fill++;
     if (blackhole) {
         fake_now += timeout_ms ? timeout_ms : 1000;
         return RP_ETIMEDOUT;
@@ -181,12 +200,62 @@ static void f_mark(void *ctx, const void *buf, uint32_t len, int armed)
     CHECK(0); /* disarm without arm */
 }
 
-static const rp_ops_t OPS = {NULL, f_post, f_send, f_wait, f_cancel, f_bwrite, f_nop, f_nop,
-                             f_nop,  f_nop,  f_now,  f_mark};
+static uint32_t signals;
+static void f_signal(void *ctx)
+{
+    (void)ctx;
+    signals++;
+}
+
+/* Demand waits for a fill completion: the worker runs meanwhile. */
+static int f_fill_wait(void *ctx, const volatile uint32_t *gen, uint32_t seen, uint32_t timeout_ms)
+{
+    (void)ctx;
+    CHECK(timeout_ms > 0);
+    if (*gen != seen)
+        return 0;
+    if (blackhole || !rp.nfill) {
+        fake_now += timeout_ms;
+        return RP_ETIMEDOUT;
+    }
+    worker_once();
+    if (*gen != seen)
+        return 0;
+    fake_now += timeout_ms; /* no completion in this slice: time passes */
+    return RP_ETIMEDOUT;
+}
+
+static uint32_t f_file_sect(void *ctx, uint32_t fid)
+{
+    (void)ctx;
+    CHECK_EQ(fid, HANDLE);
+    return file_sect_known;
+}
+
+static const rp_ops_t OPS = {.post = f_post,
+                             .send = f_send,
+                             .wait = f_wait,
+                             .cancel = f_cancel,
+                             .bwrite = f_bwrite,
+                             .fill_signal = f_signal,
+                             .fill_wait = f_fill_wait,
+                             .file_sect = f_file_sect,
+                             .lock = f_nop,
+                             .unlock = f_nop,
+                             .kick = f_nop,
+                             .idle = f_nop,
+                             .now_ms = f_now,
+                             .fill_mark = f_mark};
 
 static uint8_t ring[512 * 1024];
 static uint8_t buf[256 * 1024];
-static rp_t rp;
+
+static void worker_once(void)
+{
+    in_worker++;
+    rp_worker_step(&rp, 1000);
+    in_worker--;
+}
 
 static void setup(uint32_t ring_bytes, uint32_t pf_max)
 {
@@ -196,6 +265,10 @@ static void setup(uint32_t ring_bytes, uint32_t pf_max)
     bad_copies = copies_into_ring = 0;
     blackhole = 0;
     fake_now = 1000;
+    slot_limit = MAXREQ;
+    demand_waits_on_fill = 0;
+    file_sect_known = 0;
+    in_worker = 0;
     disk_fill(1234);
     ring_base = ring;
     ring_len = ring_bytes;
@@ -215,7 +288,7 @@ static void drain(void)
 {
     int guard = 1000;
     while (rp_inflight(&rp) && guard--)
-        rp_worker_step(&rp, 1000);
+        worker_once();
     CHECK_EQ(rp_inflight(&rp), 0);
     CHECK_EQ(nposted, 0);
 }
@@ -229,7 +302,7 @@ static void test_sequential(void)
     CHECK_EQ(rp.ra.nslots, 8);
     for (s = 0; s + 32 <= FSECT512; s += 32) {
         bad += !read_check(s, 32);
-        rp_worker_step(&rp, 1000);
+        worker_once();
     }
     drain();
     CHECK_EQ(bad, 0);
@@ -243,8 +316,9 @@ static void test_sequential(void)
     CHECK(posted_max <= 11 + RP_DIRECT_DEPTH);
 }
 
-/* No worker: demand reads find their range in flight and collect it. */
-static void test_pending_no_worker(void)
+/* Demand reads that find their range in flight wait for the worker's
+ * completion signal; they never wait on (or collect) a prefetch id. */
+static void test_pending_waits_for_worker(void)
 {
     uint32_t s;
     int bad = 0;
@@ -253,11 +327,92 @@ static void test_pending_no_worker(void)
         bad += !read_check(s, 32);
     CHECK_EQ(bad, 0);
     CHECK(rp.st.pending_hits > 0);
-    CHECK(rp.st.taken_by_demand > 0);
+    CHECK_EQ(demand_waits_on_fill, 0);
+    CHECK(signals > 0);
     CHECK_EQ(rp.st.hits + rp.st.pending_hits + rp.st.direct, rp.st.ring_reads);
     CHECK(rp.st.direct <= 3);
     drain();
     CHECK_EQ(bad_copies, 0);
+}
+
+/* Fix round 1, issue 1 (livelock): the old interleaving was "a demand read
+ * collects fill B's reply, the worker then picks B as oldest and its wait
+ * returns RP_EGONE at once"; the worker returned without blocking or
+ * progress and spun at priority 7. Reproduced deterministically: the
+ * transport forgets the oldest fill's id (as if someone else took it). Every
+ * worker step must now complete a fill; the old code left nfill unchanged. */
+static void test_worker_gone_makes_progress(void)
+{
+    uint32_t s, n0, steps = 0;
+    int i;
+    setup(sizeof(ring), 7);
+    for (s = 0; s < 64; s += 32)
+        CHECK(read_check(s, 32));
+    n0 = rp_inflight(&rp);
+    CHECK(n0 >= 2);
+    for (i = 0; i < MAXREQ; i++) /* the transport forgets every fill id */
+        if (R[i].used && R[i].buf >= ring_base && R[i].buf < ring_base + ring_len) {
+            R[i].used = 0;
+            nposted--;
+        }
+    while (rp_inflight(&rp) && steps < 3 * n0) {
+        uint32_t before = rp_inflight(&rp), g = rp.fill_gen;
+        worker_once();
+        steps++;
+        CHECK(rp_inflight(&rp) < before || rp.fill_gen != g); /* progress every step */
+    }
+    CHECK_EQ(rp_inflight(&rp), 0);
+    CHECK_EQ(rp.st.worker_gone, n0);
+    CHECK_EQ(steps, n0);
+    CHECK_EQ(narmed, 0);
+    /* the stream recovers: reads are served (direct, then prefetch again) */
+    for (s = 64; s < 512; s += 32)
+        CHECK(read_check(s, 32));
+    drain();
+    CHECK_EQ(demand_waits_on_fill, 0);
+}
+
+/* Fix round 1, issue 2: with every transport slot busy, a direct read
+ * waits for a slot (the worker frees one) instead of failing. */
+static void test_slot_pressure(void)
+{
+    uint32_t s;
+    setup(sizeof(ring), 7);
+    slot_limit = 4; /* fewer slots than prefetch wants */
+    for (s = 0; s < 1024; s += 32)
+        CHECK(read_check(s, 32));
+    CHECK(rp.st.pf_nobuf > 0);  /* prefetch gave requests up, never waited */
+    CHECK(read_check(4000, 300)); /* direct, 2 chunks, slots all taken */
+    CHECK(rp.st.direct_slot_waits > 0);
+    CHECK(posted_max <= 4);
+    CHECK_EQ(rp.st.errors, 0);
+    drain();
+    /* slots held and nothing frees them: the read limit still applies */
+    setup(sizeof(ring), 7);
+    for (s = 0; s < 128; s += 32)
+        CHECK(read_check(s, 32));
+    slot_limit = nposted;
+    blackhole = 1;
+    CHECK_EQ(rp_read(&rp, HANDLE, 8000, buf, 300), RP_ERLIM);
+    blackhole = 0;
+    slot_limit = MAXREQ;
+    drain();
+}
+
+/* Minor: prefetch never starts past a known file size. */
+static void test_file_clip(void)
+{
+    uint32_t s;
+    setup(sizeof(ring), 7);
+    file_sect_known = FSECT512 / 4;
+    for (s = FSECT512 - 1024; s < FSECT512; s += 32)
+        CHECK(read_check(s, 32));
+    drain();
+    CHECK_EQ(rp.st.pf_fail, 0);
+    CHECK(rp.st.pf_short <= 2); /* only requests straddling the end are sent */
+    CHECK(rp.st.pf_clipped > 0);
+    CHECK(rp.st.pf_issued <= 1024u / 128u + 2);
+    printf("  clip: issued %u short %u clipped %u\n", rp.st.pf_issued, rp.st.pf_short, rp.st.pf_clipped);
 }
 
 /* A write inside the prefetched window is never served stale. */
@@ -268,7 +423,7 @@ static void test_write_invalidates(void)
     setup(sizeof(ring), 7);
     for (s = 0; s < 256; s += 32)
         CHECK(read_check(s, 32));
-    rp_worker_step(&rp, 1000);
+    worker_once();
     memset(w, 0x5A, sizeof(w));
     CHECK_EQ(rp_write(&rp, HANDLE, 300, w, 10), 10); /* unaligned range */
     CHECK(read_check(256, 64));                      /* covers 300..309 */
@@ -330,7 +485,10 @@ static void test_rlim(void)
 int main(void)
 {
     RUN(test_sequential);
-    RUN(test_pending_no_worker);
+    RUN(test_pending_waits_for_worker);
+    RUN(test_worker_gone_makes_progress);
+    RUN(test_slot_pressure);
+    RUN(test_file_clip);
     RUN(test_write_invalidates);
     RUN(test_direct_paths);
     RUN(test_rlim);

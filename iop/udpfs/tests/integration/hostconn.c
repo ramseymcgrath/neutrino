@@ -147,7 +147,15 @@ int hc_open(hostconn_t *h, uint32_t disc_ip, uint16_t disc_port, uint16_t hint, 
     fcntl(h->wakefd[0], F_SETFL, O_NONBLOCK);
     fcntl(h->wakefd[1], F_SETFL, O_NONBLOCK);
     pthread_mutex_init(&h->mu, NULL);
-    pthread_mutex_init(&h->wmu, NULL);
+    {
+        /* Recursive: conn_take/conn_post run under wmu and may raise a wake
+         * (CONN_WAKE_CONN when a slot frees) that h_wake delivers under wmu. */
+        pthread_mutexattr_t ma;
+        pthread_mutexattr_init(&ma);
+        pthread_mutexattr_settype(&ma, PTHREAD_MUTEX_RECURSIVE);
+        pthread_mutex_init(&h->wmu, &ma);
+        pthread_mutexattr_destroy(&ma);
+    }
     pthread_mutex_init(&h->mut, NULL);
     pthread_cond_init(&h->wcv, NULL);
 
@@ -219,10 +227,6 @@ int hc_wait_timeout(hostconn_t *h, uint32_t id, uint32_t timeout_ms, uint32_t *r
             break;
         }
     }
-    /* Another thread may wait for the same id (udprdma_wait_recv does the
-     * same with the slot's event bit): let it see the id is gone. */
-    if (r != CONN_EAGAIN && r != CONN_EINVAL)
-        pthread_cond_broadcast(&h->wcv);
     pthread_mutex_unlock(&h->wmu);
     return r;
 }
@@ -232,6 +236,33 @@ int hc_cancel(hostconn_t *h, uint32_t id)
     int r;
     while ((r = conn_cancel(&h->c, id)) == CONN_EBUSY)
         sched_yield();
+    return r;
+}
+
+int hc_post_wait(hostconn_t *h, void *rbuf, uint32_t rcap, void *rhdr, uint32_t rhcap, uint32_t *id,
+                 uint32_t timeout_ms)
+{
+    struct timespec dl;
+    int r;
+    clock_gettime(CLOCK_REALTIME, &dl);
+    dl.tv_sec += timeout_ms / 1000u;
+    dl.tv_nsec += (long)(timeout_ms % 1000u) * 1000000L;
+    if (dl.tv_nsec >= 1000000000L) {
+        dl.tv_sec++;
+        dl.tv_nsec -= 1000000000L;
+    }
+    /* Slot frees raise CONN_WAKE_CONN, which h_wake broadcasts under wmu. */
+    pthread_mutex_lock(&h->wmu);
+    while ((r = conn_post(&h->c, rbuf, rcap, rhdr, rhcap, id)) == CONN_ENOSLOT) {
+        h->nobuf_waits++;
+        if (!timeout_ms)
+            pthread_cond_wait(&h->wcv, &h->wmu);
+        else if (pthread_cond_timedwait(&h->wcv, &h->wmu, &dl) == ETIMEDOUT) {
+            r = conn_post(&h->c, rbuf, rcap, rhdr, rhcap, id);
+            break;
+        }
+    }
+    pthread_mutex_unlock(&h->wmu);
     return r;
 }
 
@@ -256,7 +287,13 @@ int hc_call(hostconn_t *h, const void *hdr, uint32_t hdr_len, const void *data, 
     int r;
     if (mutating)
         pthread_mutex_lock(&h->mut);
-    r = conn_post(&h->c, rbuf, rcap, rhdr, rhcap, &id); /* post before send */
+    /* post before send; all slots busy: wait for one (as udprdma_call) */
+    {
+        uint32_t before = h->nobuf_waits;
+        r = hc_post_wait(h, rbuf, rcap, rhdr, rhcap, &id, 0);
+        if (h->nobuf_waits != before)
+            h->call_slot_waits++;
+    }
     if (r >= 0) {
         r = conn_send(&h->c, id, hdr, hdr_len, data, data_len, mutating);
         if (r == CONN_EBUSY) {

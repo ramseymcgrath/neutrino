@@ -1,6 +1,12 @@
 # Name of loaded config, to show to user
 name = "UDPFS driver"
 
+# UDPFS has no filesystem layer (udpfs_fhi serves the files). The loader
+# only forces BSDFS "no" for bsd = "udpfs"; every other udpfs variant must
+# say so itself, or the default exfat layer loads fhi_bd.irx first and
+# udpfs_fhi exits. Read when this file is loaded (main.c, before BSDFS).
+default_bsdfs = "no"
+
 # Drivers this driver depends on (config file must exist)
 depends = ["i_dev9_hidden"]
 

@@ -10,6 +10,8 @@
  * opts: --disc IP:PORT --hint P --ra KIB (0 = ring off) --slot KIB --pf N
  *       --rlim S --rsize SECTORS512 (default 32 = 16 KiB) --ops N --seed N
  *       --hook-at BYTES --hook-cmd CMD (seq: run CMD once after BYTES)
+ *       --hold N (occupy N transport slots with posted, never-sent requests:
+ *       prefetch, direct reads and writes compete for the rest)
  *
  * Checks: data (seq: by the caller's sha256 of OUT; random: every read vs
  * REF), and "no fill_done before release": every payload copy into ring
@@ -52,6 +54,7 @@ static uint64_t ring_copies, violations, arm_errors;
 
 static uint32_t opt_ra_kib = 768, opt_pf = 0, opt_rlim = 600, opt_rsize = 32, opt_ops = 20000, opt_seed = 1;
 static uint64_t opt_hook_at = ~0ull;
+static uint32_t opt_hold; /* request slots taken by never-sent posts (slot pressure) */
 static const char *opt_hook_cmd;
 
 static double now_s(void)
@@ -74,10 +77,57 @@ static uint32_t get32(const uint8_t *p)
 
 /* ---- rp_ops_t over hostconn ---- */
 
-static int o_post(void *ctx, void *buf, uint32_t cap, void *rhdr, uint32_t rhcap, uint32_t *id)
+static int o_post(void *ctx, void *buf, uint32_t cap, void *rhdr, uint32_t rhcap, uint32_t *id, uint32_t wait_ms)
+{
+    int r;
+    (void)ctx;
+    if (wait_ms == 0)
+        r = conn_post(&H.c, buf, cap, rhdr, rhcap, id);
+    else
+        r = hc_post_wait(&H, buf, cap, rhdr, rhcap, id, wait_ms == RP_WAIT_FOREVER ? 0 : wait_ms);
+    if (r == CONN_ENOSLOT)
+        return RP_ENOBUF;
+    return r < 0 ? -1 : 0;
+}
+
+/* fill-completed signal (IOP: event flag bit) */
+static pthread_mutex_t fmu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t fcv = PTHREAD_COND_INITIALIZER;
+static void o_fill_signal(void *ctx)
 {
     (void)ctx;
-    return conn_post(&H.c, buf, cap, rhdr, rhcap, id) < 0 ? -1 : 0;
+    pthread_mutex_lock(&fmu);
+    pthread_cond_broadcast(&fcv);
+    pthread_mutex_unlock(&fmu);
+}
+static int o_fill_wait(void *ctx, const volatile uint32_t *gen, uint32_t seen, uint32_t timeout_ms)
+{
+    struct timespec dl;
+    int r = 0;
+    (void)ctx;
+    clock_gettime(CLOCK_REALTIME, &dl);
+    dl.tv_sec += timeout_ms / 1000u;
+    dl.tv_nsec += (long)(timeout_ms % 1000u) * 1000000L;
+    if (dl.tv_nsec >= 1000000000L) {
+        dl.tv_sec++;
+        dl.tv_nsec -= 1000000000L;
+    }
+    /* *gen is bumped under the engine lock before o_fill_signal takes fmu:
+     * checking it under fmu cannot miss the broadcast. */
+    pthread_mutex_lock(&fmu);
+    while (*gen == seen && r != ETIMEDOUT)
+        r = pthread_cond_timedwait(&fcv, &fmu, &dl);
+    r = *gen != seen ? 0 : RP_ETIMEDOUT;
+    pthread_mutex_unlock(&fmu);
+    return r;
+}
+
+static int32_t size_handle = -1;
+static uint64_t size_bytes;
+static uint32_t o_file_sect(void *ctx, uint32_t fid)
+{
+    (void)ctx;
+    return (int32_t)fid == size_handle ? (uint32_t)((size_bytes + 2047) / 2048) : 0;
 }
 
 static int o_send(void *ctx, uint32_t id, const void *hdr, uint32_t hlen)
@@ -240,13 +290,14 @@ static void print_stats(const char *tag, double secs)
     uint32_t served = s->hits + s->pending_hits;
     conn_get_stats(&H.c, &c);
     printf("%s: ring %u KiB (%u slots x %u KiB, pf_max %u) reads %u ring_reads %u hits %u pending_hits %u "
-           "pending_waits %u direct %u taken_by_demand %u\n",
+           "pending_waits %u direct %u worker_gone %u direct_slot_waits %u post_slot_waits %u call_slot_waits %u\n",
            tag, RP.ra.nslots * RP.ra.slot_bytes / 1024, RP.ra.nslots, RP.ra.slot_bytes / 1024, RP.pf_max, s->reads,
-           s->ring_reads, s->hits, s->pending_hits, s->pending_waits, s->direct, s->taken_by_demand);
-    printf("%s: hit ratio %.4f (immediate %.4f) pf issued %u ok %u short %u fail %u nobuf %u; ra evictions %u stale %u "
+           s->ring_reads, s->hits, s->pending_hits, s->pending_waits, s->direct, s->worker_gone,
+           s->direct_slot_waits, H.nobuf_waits, H.call_slot_waits);
+    printf("%s: hit ratio %.4f (immediate %.4f) pf issued %u ok %u short %u clipped %u fail %u nobuf %u; ra evictions %u stale %u "
            "aborts %u; errors %u rlim_fail %u writes %u max_read_ms %u\n",
            tag, s->ring_reads ? (double)served / s->ring_reads : 0.0,
-           s->ring_reads ? (double)s->hits / s->ring_reads : 0.0, s->pf_issued, s->pf_ok, s->pf_short, s->pf_fail,
+           s->ring_reads ? (double)s->hits / s->ring_reads : 0.0, s->pf_issued, s->pf_ok, s->pf_short, s->pf_clipped, s->pf_fail,
            s->pf_nobuf,
            RP.ra.st.evictions, RP.ra.st.stale_drop, RP.ra.st.aborts, s->errors, s->rlim_fail, s->writes,
            s->max_wait_ms);
@@ -271,6 +322,8 @@ static int cmd_seq(const char *path, const char *out)
         return 1;
     }
     rp_invalidate_file(&RP, h); /* open */
+    size_handle = h;
+    size_bytes = size;
     buf = malloc(size);
     t0 = now_s();
     while (off < size) {
@@ -334,6 +387,8 @@ static int cmd_random(const char *path, const char *refpath)
         return 1;
     }
     rp_invalidate_file(&RP, h);
+    size_handle = h;
+    size_bytes = size;
     ref = malloc(size);
     buf = malloc(512 * 1024);
     wbuf = malloc(64 * 1024);
@@ -419,8 +474,20 @@ static int cmd_random(const char *path, const char *refpath)
 
 int main(int argc, char **argv)
 {
-    static const rp_ops_t ops = {NULL,   o_post, o_send, o_wait, o_cancel, o_bwrite, o_lock,
-                                 o_unlock, o_kick, o_idle, o_now, o_mark};
+    static const rp_ops_t ops = {.post = o_post,
+                                 .send = o_send,
+                                 .wait = o_wait,
+                                 .cancel = o_cancel,
+                                 .bwrite = o_bwrite,
+                                 .fill_signal = o_fill_signal,
+                                 .fill_wait = o_fill_wait,
+                                 .file_sect = o_file_sect,
+                                 .lock = o_lock,
+                                 .unlock = o_unlock,
+                                 .kick = o_kick,
+                                 .idle = o_idle,
+                                 .now_ms = o_now,
+                                 .fill_mark = o_mark};
     uint32_t ip = 0x7F000001;
     uint16_t port = 62976, hint = 0;
     pthread_t wt;
@@ -458,6 +525,8 @@ int main(int argc, char **argv)
             opt_seed = (uint32_t)atoi(argv[++i]);
         } else if (!strcmp(a, "--hook-at")) {
             opt_hook_at = strtoull(argv[++i], NULL, 0);
+        } else if (!strcmp(a, "--hold")) {
+            opt_hold = (uint32_t)atoi(argv[++i]);
         } else if (!strcmp(a, "--hook-cmd")) {
             opt_hook_cmd = argv[++i];
         } else {
@@ -477,12 +546,20 @@ int main(int argc, char **argv)
         ring = aligned_alloc(64, ring_bytes);
         memset(ring, 0xCC, ring_bytes);
     }
-    /* Same sizing as udpfs_fhi.c: prefetch keeps CONN_SLOTS - direct
-     * depth - 2 (one mutating request, one spare/zombie) at most. */
-    rp_init(&RP, &ops, ring, ring_bytes, slot_bytes,
-            opt_pf ? opt_pf : (uint32_t)(CONN_SLOTS - RP_DIRECT_DEPTH - 2), opt_rlim);
+    /* Same sizing as udpfs_fhi.c: RP_PF_MAX(CONN_SLOTS) (= 11). */
+    rp_init(&RP, &ops, ring, ring_bytes, slot_bytes, opt_pf ? opt_pf : (uint32_t)RP_PF_MAX(CONN_SLOTS), opt_rlim);
     printf("connected: session %08x; ring %u KiB, %u slots, pf_max %u, rlim %u s\n", H.c.session_id,
            RP.ra.nslots * RP.ra.slot_bytes / 1024, RP.ra.nslots, RP.pf_max, opt_rlim);
+    {
+        static uint8_t hold_buf[16];
+        static uint32_t hold_id[CONN_SLOTS];
+        uint32_t k;
+        for (k = 0; k < opt_hold && k < CONN_SLOTS; k++)
+            if (conn_post(&H.c, hold_buf, sizeof(hold_buf), NULL, 0, &hold_id[k]) < 0)
+                fprintf(stderr, "hold %u failed\n", k);
+        if (opt_hold)
+            printf("holding %u of %u transport slots\n", opt_hold, CONN_SLOTS);
+    }
     pthread_create(&wt, NULL, worker, NULL);
     if (!strcmp(argv[i], "seq"))
         rc = cmd_seq(argv[i + 1], argv[i + 2]);

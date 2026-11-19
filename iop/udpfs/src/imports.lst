@@ -17,6 +17,10 @@ I_SysClock2USec
 I_SetAlarm
 I_CancelAlarm
 I_USec2SysClock
+#ifdef FEATURE_UDPFS_FHI
+I_GetThreadId
+I_ReferThreadStatus
+#endif
 thbase_IMPORTS_end
 
 intrman_IMPORTS_start

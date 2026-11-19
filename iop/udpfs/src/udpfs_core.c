@@ -554,8 +554,8 @@ int udpfs_core_bread(int32_t handle, uint64_t sector, void *buffer, uint32_t cou
             req.sector_nr_hi = (uint32_t)(sec >> 32);
             q[k].n = n;
             /* post the reply buffer, then send (spec order) */
-            if (udprdma_post_recv(g_socket, &q[k].id, (uint8_t *)buffer + issued * sector_size,
-                                  n * sector_size, &q[k].res, sizeof(q[k].res)) != UDPRDMA_OK) {
+            if (udprdma_post_recv_wait(g_socket, &q[k].id, (uint8_t *)buffer + issued * sector_size,
+                                       n * sector_size, &q[k].res, sizeof(q[k].res), 0) != UDPRDMA_OK) {
                 err = -EIO;
                 break;
             }

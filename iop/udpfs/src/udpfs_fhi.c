@@ -24,6 +24,7 @@
 #include <sysmem.h>
 #include <thbase.h>
 #include <thsemap.h>
+#include <thevent.h>
 #include <stdio.h>
 #include <loadcore.h>
 
@@ -31,6 +32,7 @@
 #include "udpfs_core.h"
 #include "udprdma.h"
 #include "fhi_fileid_config.h"
+#include "v2/conn.h"
 #include "v2/rapath.h"
 
 #define FHI_RA_DEFAULT_KIB 768 /* see task-11-report.md: WAN Goal 1 sizing */
@@ -38,24 +40,36 @@
 #define FHI_RA_MIN         (2u * FHI_RA_SLOT)
 #define FHI_PF_PRIO        7
 #define FHI_PF_STACK       0x800
-/* Transport slots: prefetch keeps at most CONN_SLOTS (16) minus the direct
- * read pipeline minus 2 (one mutating write, one spare for a zombie). */
-#define FHI_PF_MAX         (16u - RP_DIRECT_DEPTH - 2u)
+/* Transport slots: prefetch keeps at most CONN_SLOTS minus the direct read
+ * pipeline (2), the mutating request (1) and zombie slack (2) = 11. */
+#define FHI_PF_MAX         RP_PF_MAX(CONN_SLOTS)
+#define FHI_FILL_BIT       1u
+#define FHI_STACK_PAINT    0xA5u
 
 /* Module settings - populated by EE loader via MODULE_SETTINGS_MAGIC scan */
 struct fhi_fileid fhi = {MODULE_SETTINGS_MAGIC};
 
 static int g_sema = -1; /* rapath lock */
 static int g_kick = -1; /* prefetch thread wake-up */
+static int g_fill_ef = -1; /* fill completed (FHI_FILL_BIT) */
 static rp_t g_rp;
 static uint32_t g_gen;
 static uint32_t g_ra_kib = FHI_RA_DEFAULT_KIB, g_rlim_s = 600, g_mtu = 0;
 
 /* ---- rapath ops over udprdma ---- */
 
-static int o_post(void *ctx, void *buf, uint32_t cap, void *rhdr, uint32_t rhcap, uint32_t *id)
+static int o_post(void *ctx, void *buf, uint32_t cap, void *rhdr, uint32_t rhcap, uint32_t *id,
+                  uint32_t wait_ms)
 {
-    return udprdma_post_recv((udprdma_socket_t *)ctx, id, buf, cap, rhdr, rhcap) == UDPRDMA_OK ? 0 : -1;
+    udprdma_socket_t *s = ctx;
+    int r;
+    if (wait_ms == 0)
+        r = udprdma_post_recv(s, id, buf, cap, rhdr, rhcap);
+    else /* udprdma: 0 = forever */
+        r = udprdma_post_recv_wait(s, id, buf, cap, rhdr, rhcap, wait_ms == RP_WAIT_FOREVER ? 0 : wait_ms);
+    if (r == UDPRDMA_OK)
+        return 0;
+    return r == UDPRDMA_ERR_NOBUF ? RP_ENOBUF : -1;
 }
 
 static int o_send(void *ctx, uint32_t id, const void *hdr, uint32_t hlen)
@@ -69,7 +83,7 @@ static int o_wait(void *ctx, uint32_t id, uint32_t timeout_ms, uint32_t *rhl)
     if (r == UDPRDMA_ERR_TIMEOUT)
         return RP_ETIMEDOUT;
     if (r == UDPRDMA_ERR_INVAL)
-        return RP_EGONE; /* the other waiter collected it */
+        return RP_EGONE; /* id unknown: nothing writes its buffer */
     return r;
 }
 
@@ -82,6 +96,37 @@ static int o_bwrite(void *ctx, int32_t handle, uint32_t sector, const void *buf,
 {
     (void)ctx;
     return udpfs_core_bwrite(handle, (uint64_t)sector, buf, count, 512);
+}
+
+static void o_fill_signal(void *ctx)
+{
+    (void)ctx;
+    SetEventFlag(g_fill_ef, FHI_FILL_BIT);
+}
+
+/* Clear, then check the generation: a completion after the check leaves
+ * the bit set, so it is never lost (several waiters are fine: each clears
+ * before checking). */
+static int o_fill_wait(void *ctx, const volatile uint32_t *gen, uint32_t seen, uint32_t timeout_ms)
+{
+    (void)ctx;
+    for (;;) {
+        ClearEventFlag(g_fill_ef, ~FHI_FILL_BIT);
+        if (*gen != seen)
+            return 0;
+        if (udprdma_wait_bit(g_fill_ef, FHI_FILL_BIT, timeout_ms) == UDPRDMA_ERR_TIMEOUT)
+            return *gen != seen ? 0 : RP_ETIMEDOUT;
+    }
+}
+
+static uint32_t o_file_sect(void *ctx, uint32_t fid)
+{
+    int i;
+    (void)ctx;
+    for (i = 0; i < FHI_MAX_FILES; i++)
+        if (fhi.file[i].id == (int)fid)
+            return (uint32_t)((fhi.file[i].size + 2047u) / 2048u);
+    return 0;
 }
 
 static void o_lock(void *ctx)
@@ -118,11 +163,48 @@ static uint32_t o_now(void *ctx)
     return sec * 1000u + usec / 1000u;
 }
 
+/* Prefetch thread stack high-water: paint the unused part at start, log
+ * whenever the deepest use grows (checked every 4096 steps). */
+static uint8_t *g_pf_stack;
+static uint32_t g_pf_stack_size, g_pf_hw;
+
+static void __attribute__((noinline)) stack_paint(void)
+{
+    iop_thread_info_t info;
+    uint8_t *p, *lim = (uint8_t *)__builtin_frame_address(0) - 256;
+    if (ReferThreadStatus(GetThreadId(), &info) < 0 || info.stack == NULL)
+        return;
+    g_pf_stack = info.stack;
+    g_pf_stack_size = (uint32_t)info.stackSize;
+    for (p = g_pf_stack; p < lim; p++)
+        *p = FHI_STACK_PAINT;
+}
+
+static void stack_check(void)
+{
+    uint8_t *p = g_pf_stack;
+    uint32_t used;
+    if (p == NULL)
+        return;
+    while (p < g_pf_stack + g_pf_stack_size && *p == FHI_STACK_PAINT)
+        p++;
+    used = (uint32_t)(g_pf_stack + g_pf_stack_size - p);
+    if (used > g_pf_hw) {
+        g_pf_hw = used;
+        printf("udpfs_fhi: prefetch stack high-water %u of %u B\n", (unsigned)used, (unsigned)g_pf_stack_size);
+    }
+}
+
 static void prefetch_thread(void *arg)
 {
+    uint32_t n = 0;
     (void)arg;
-    for (;;)
+    stack_paint();
+    for (;;) {
         rp_worker_step(&g_rp, 1000);
+        if ((++n & 4095u) == 1u)
+            stack_check();
+    }
 }
 
 /* Session changed (handles invalid, reads fail): drop the cache. */
@@ -246,10 +328,22 @@ static void *ring_alloc(uint32_t *bytes)
  */
 int fhi_init(int argc, char *argv[])
 {
-    static const rp_ops_t ops_tmpl = {NULL, o_post, o_send, o_wait, o_cancel, o_bwrite, o_lock, o_unlock,
-                                      o_kick, o_idle, o_now, NULL};
+    static const rp_ops_t ops_tmpl = {.post = o_post,
+                                      .send = o_send,
+                                      .wait = o_wait,
+                                      .cancel = o_cancel,
+                                      .bwrite = o_bwrite,
+                                      .fill_signal = o_fill_signal,
+                                      .fill_wait = o_fill_wait,
+                                      .file_sect = o_file_sect,
+                                      .lock = o_lock,
+                                      .unlock = o_unlock,
+                                      .kick = o_kick,
+                                      .idle = o_idle,
+                                      .now_ms = o_now};
     rp_ops_t ops = ops_tmpl;
     iop_sema_t sema_info;
+    iop_event_t ef_info;
     iop_thread_t th;
     uint32_t ring_bytes = 0;
     void *ring = NULL;
@@ -277,7 +371,11 @@ int fhi_init(int argc, char *argv[])
     g_sema = CreateSema(&sema_info);
     sema_info.initial = 0;
     g_kick = CreateSema(&sema_info);
-    if (g_sema < 0 || g_kick < 0) {
+    ef_info.attr = EA_MULTI; /* several demand readers may wait */
+    ef_info.option = 0;
+    ef_info.bits = 0;
+    g_fill_ef = CreateEventFlag(&ef_info);
+    if (g_sema < 0 || g_kick < 0 || g_fill_ef < 0) {
         M_DEBUG("udpfs_fhi: failed to create semaphores\n");
         return MODULE_NO_RESIDENT_END;
     }

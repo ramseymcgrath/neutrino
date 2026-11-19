@@ -49,6 +49,7 @@ struct udprdma_socket
     uint16_t port;
     int net_ef, req_ef, mut_sema, net_tid;
     uint32_t last_stats_us;
+    uint32_t st_nobuf_waits; /* posts that waited for a free slot */
     /* Pre-initialised headers, one per destination: switching between the
      * peer (ACK/DATA/resume unicast) and discovery broadcast never runs
      * udp_packet_init / arp_resolve again (up to 500 ms) on the hot path. */
@@ -413,6 +414,51 @@ static unsigned int wait_alarm_cb(void *arg)
     return 0;
 }
 
+int udprdma_wait_bit(int ef, uint32_t bit, uint32_t timeout_ms)
+{
+    wait_alarm_t w;
+    iop_sys_clock_t clk;
+    u32 bits;
+    w.ef = ef;
+    w.bit = bit;
+    w.fired = 0;
+    if (timeout_ms) {
+        USec2SysClock(timeout_ms * 1000u, &clk);
+        SetAlarm(&clk, wait_alarm_cb, &w);
+    }
+    WaitEventFlag(ef, bit, WEF_OR, &bits);
+    if (timeout_ms)
+        CancelAlarm(wait_alarm_cb, &w);
+    return w.fired ? UDPRDMA_ERR_TIMEOUT : UDPRDMA_OK;
+}
+
+#define SLOT_WAIT_SLICE_MS 50 /* re-check bound: CONN_WAKE_CONN has several clearers */
+
+int udprdma_post_recv_wait(udprdma_socket_t *s, uint32_t *request_id, void *buf, uint32_t size,
+                           void *app_hdr, uint32_t app_hdr_size, uint32_t timeout_ms)
+{
+    uint32_t t0 = op_now(NULL);
+    int r;
+    for (;;) {
+        uint32_t slice = SLOT_WAIT_SLICE_MS;
+        /* Clear before trying: a slot freed after the try leaves the bit set. */
+        if (s != NULL)
+            ClearEventFlag(s->req_ef, ~CONN_WAKE_CONN);
+        r = udprdma_post_recv(s, request_id, buf, size, app_hdr, app_hdr_size);
+        if (r != UDPRDMA_ERR_NOBUF)
+            return r;
+        if (timeout_ms) {
+            uint32_t el = (op_now(NULL) - t0) / 1000u;
+            if (el >= timeout_ms)
+                return r;
+            if (timeout_ms - el < slice)
+                slice = timeout_ms - el;
+        }
+        s->st_nobuf_waits++;
+        udprdma_wait_bit(s->req_ef, CONN_WAKE_CONN, slice);
+    }
+}
+
 int udprdma_wait_recv(udprdma_socket_t *s, uint32_t request_id, uint32_t timeout_ms,
                       uint32_t *app_hdr_len)
 {
@@ -436,14 +482,8 @@ int udprdma_wait_recv(udprdma_socket_t *s, uint32_t request_id, uint32_t timeout
         /* Clear our bit before checking: a wake after the check stays set. */
         ClearEventFlag(s->req_ef, ~w.bit);
         r = conn_take(&s->c, request_id, app_hdr_len);
-        if (r != CONN_EAGAIN) {
-            /* Task 11: a demand read and the prefetch thread may both wait
-             * for one id; whoever takes the reply wakes the other, whose
-             * conn_take then finds the id gone (UDPRDMA_ERR_INVAL). */
-            if (r != CONN_EINVAL)
-                SetEventFlag(s->req_ef, w.bit);
+        if (r != CONN_EAGAIN)
             break;
-        }
         if (w.fired) {
             r = UDPRDMA_ERR_TIMEOUT;
             break;
@@ -476,17 +516,17 @@ int udprdma_call(udprdma_socket_t *s, const void *app_hdr, uint32_t app_hdr_size
         return UDPRDMA_ERR_INVAL;
     if (flags & UDPRDMA_F_MUTATING)
         WaitSema(s->mut_sema); /* R13: one mutating request outstanding */
-    r = udprdma_post_recv(s, &id, rbuf, rbuf_size, reply_hdr, reply_hdr_size);
+    /* All slots busy (prefetch, zombies): wait for one, never fail. */
+    r = udprdma_post_recv_wait(s, &id, rbuf, rbuf_size, reply_hdr, reply_hdr_size, 0);
     if (r == UDPRDMA_OK) {
         r = udprdma_send_msg(s, id, app_hdr, app_hdr_size, data, data_size, flags);
         while (r == UDPRDMA_ERR_BUSY) {
             /* A canceled mutating request still holds R13 until the server
              * is done with it (its reply discarded, or a reset). */
-            u32 bits;
             ClearEventFlag(s->req_ef, ~CONN_WAKE_CONN);
             r = udprdma_send_msg(s, id, app_hdr, app_hdr_size, data, data_size, flags);
             if (r == UDPRDMA_ERR_BUSY)
-                WaitEventFlag(s->req_ef, CONN_WAKE_CONN, WEF_OR, &bits);
+                udprdma_wait_bit(s->req_ef, CONN_WAKE_CONN, SLOT_WAIT_SLICE_MS);
         }
         if (r != UDPRDMA_OK)
             udprdma_cancel_recv(s, id);
