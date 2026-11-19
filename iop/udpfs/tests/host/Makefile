@@ -1,0 +1,35 @@
+# Host unit tests for the udpfs v2 pure-logic modules (src/v2).
+#   make test   builds and runs all tests, plain and with ASan/UBSan
+#   make plain  plain build only;  make asan  sanitizer build only
+SRC     := ../../src/v2
+CC      ?= cc
+CFLAGS  := -Wall -Wextra -Werror -std=c99 -O2 -g -I$(SRC)
+ASAN    := -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer
+TESTS   := test_wire test_rxmap test_rto test_ra
+OUT     := build
+
+test_wire_SRCS  := test_wire.c $(SRC)/wire2.c
+test_rxmap_SRCS := test_rxmap.c $(SRC)/rxmap.c
+test_rto_SRCS   := test_rto.c $(SRC)/rto.c
+test_ra_SRCS    := test_ra.c $(SRC)/ra.c
+
+.PHONY: test plain asan clean
+test: plain asan
+
+plain: $(TESTS:%=$(OUT)/plain/%)
+	@rc=0; for t in $^; do echo "== $$t"; ./$$t || rc=1; done; exit $$rc
+
+asan: $(TESTS:%=$(OUT)/asan/%)
+	@rc=0; for t in $^; do echo "== $$t"; ./$$t || rc=1; done; exit $$rc
+
+.SECONDEXPANSION:
+$(OUT)/plain/%: $$(%_SRCS) check.h $(wildcard $(SRC)/*.h)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -o $@ $($*_SRCS)
+
+$(OUT)/asan/%: $$(%_SRCS) check.h $(wildcard $(SRC)/*.h)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(ASAN) -o $@ $($*_SRCS)
+
+clean:
+	rm -rf build
