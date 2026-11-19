@@ -555,7 +555,8 @@ static void rx_hello(conn_t *c, const uint8_t *h, uint32_t len, uint32_t ip, uin
         } else if (!c->holding) {
             /* resumed = 1: hold the re-issue one interval, so a resumed = 0
              * for the same epoch (a restarted server's first answer,
-             * reordered) still wins (R20 makes the server consistent). */
+             * reordered) still wins (R22: the server answers resumed = 1
+             * only for a session whose requests ran, so it is consistent). */
             c->holding = 1;
             c->hold_us = now + CONN_HELLO_INTERVAL_US;
             c->hold_p = p;
@@ -840,7 +841,8 @@ static uint32_t run_timers(conn_t *c, uint32_t now)
                  * request in best's epoch would be dropped and the stall
                  * resume would hit a fresh session (resumed = 0, R22).
                  * Confirm with one HELLO past every probe, best's payload,
-                 * and adopt its answer. */
+                 * and adopt its answer. Unbounded, like the initial probe:
+                 * connect blocks until a HELLO_ACK (no dial timeout here). */
                 c->settling = 0;
                 c->confirming = 1;
                 c->hello_epoch++;
