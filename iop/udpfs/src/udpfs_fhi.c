@@ -56,6 +56,7 @@ static rp_t g_rp;
 static uint32_t g_gen;
 static uint32_t g_mem_kb; /* IOP free KiB at module start (NSTAT mem) */
 static uint32_t g_ra_kib = FHI_RA_DEFAULT_KIB, g_rlim_s = 600, g_mtu = 0;
+static uint32_t g_ballast_kib; /* DIAG: allocate and never use (memory-pressure test) */
 
 /* ---- rapath ops over udprdma ---- */
 
@@ -397,6 +398,8 @@ int fhi_init(int argc, char *argv[])
             g_mtu = parse_u32(v);
         else if (arg_is(argv[i], "rlim=", &v))
             g_rlim_s = parse_u32(v);
+        else if (arg_is(argv[i], "ballast=", &v))
+            g_ballast_kib = parse_u32(v);
     }
     if (g_mtu > 0xFFFF)
         g_mtu = 0;
@@ -435,6 +438,11 @@ int fhi_init(int argc, char *argv[])
 
     if (g_ra_kib)
         ring = ring_alloc(&ring_bytes);
+    if (g_ballast_kib) {
+        void *b = AllocSysMemory(ALLOC_FIRST, g_ballast_kib * 1024u, NULL);
+        printf("udpfs_fhi: DIAG ballast %u KiB at %p, IOP free now %u B (largest %u B)\n", (unsigned)g_ballast_kib, b,
+            (unsigned)QueryTotalFreeMemSize(), (unsigned)QueryMaxFreeMemSize());
+    }
     if (g_mem_kb == 0) /* ra=0: ring_alloc did not run */
         g_mem_kb = (uint32_t)QueryTotalFreeMemSize() / 1024u;
     ops.ctx = udpfs_core_socket();
