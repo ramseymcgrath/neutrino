@@ -56,7 +56,9 @@ static rp_t g_rp;
 static uint32_t g_gen;
 static uint32_t g_mem_kb; /* IOP free KiB at module start (NSTAT mem) */
 static uint32_t g_ra_kib = FHI_RA_DEFAULT_KIB, g_rlim_s = 600, g_mtu = 0;
-static uint32_t g_ballast_kib; /* DIAG: allocate and never use (memory-pressure test) */
+static uint32_t g_ballast_kib, g_verify, g_vlog; /* DIAG */
+static uint8_t *g_vbuf; /* DIAG verify scratch, 64 KiB */
+static uint32_t g_vmis; /* DIAG: allocate and never use (memory-pressure test) */
 
 /* ---- rapath ops over udprdma ---- */
 
@@ -245,6 +247,36 @@ uint32_t fhi_size(int file_handle)
     return fhi.file[file_handle].size / 512;
 }
 
+/* DIAG verify=N: re-read every read directly from the server and compare;
+ * log the first N reads and every mismatch. */
+static void verify_read(int32_t h, const void *buf, uint32_t sec, uint32_t cnt, int ret, int hit)
+{
+    uint32_t off, n, j, bad = 0xFFFFFFFFu;
+    int r = 0;
+    if (g_vbuf == NULL || ret <= 0)
+        goto log;
+    for (off = 0; off < cnt && bad == 0xFFFFFFFFu; off += n) {
+        n = cnt - off > 128u ? 128u : cnt - off;
+        r = udpfs_core_bread(h, (uint64_t)(sec + off), g_vbuf, n, 512);
+        if (r != (int)n)
+            break;
+        for (j = 0; j < n * 512u; j++)
+            if (g_vbuf[j] != ((const uint8_t *)buf)[off * 512u + j]) {
+                bad = off * 512u + j;
+                break;
+            }
+    }
+log:
+    if (bad != 0xFFFFFFFFu) {
+        g_vmis++;
+        printf("udpfs_fhi: VERIFY MISMATCH s=%u n=%u hit=%d byte=%u (mis %u)\n", (unsigned)sec, (unsigned)cnt, hit,
+            (unsigned)bad, (unsigned)g_vmis);
+    } else if (g_vlog < g_verify) {
+        printf("udpfs_fhi: rd s=%u n=%u ret=%d hit=%d vr=%d ok\n", (unsigned)sec, (unsigned)cnt, ret, hit, r);
+    }
+    g_vlog++;
+}
+
 /*
  * FHI interface: read sectors from file
  */
@@ -263,7 +295,13 @@ int fhi_read(int file_handle, void *buffer, unsigned int sector_start, unsigned 
     if (server_handle < 0 || !udpfs_core_handle_ok(server_handle))
         return 0;
 
-    ret = rp_read(&g_rp, server_handle, sector_start, buffer, sector_count);
+    {
+        uint32_t h0 = g_rp.st.hits + g_rp.st.pending_hits;
+        ret = rp_read(&g_rp, server_handle, sector_start, buffer, sector_count);
+        if (g_verify)
+            verify_read(server_handle, buffer, sector_start, sector_count, ret,
+                        g_rp.st.hits + g_rp.st.pending_hits != h0);
+    }
     if (ret < 0) {
         M_DEBUG("udpfs_fhi: read failed (%d)\n", ret);
         return 0;
@@ -398,6 +436,8 @@ int fhi_init(int argc, char *argv[])
             g_mtu = parse_u32(v);
         else if (arg_is(argv[i], "rlim=", &v))
             g_rlim_s = parse_u32(v);
+        else if (arg_is(argv[i], "verify=", &v))
+            g_verify = parse_u32(v);
         else if (arg_is(argv[i], "ballast=", &v))
             g_ballast_kib = parse_u32(v);
     }
@@ -438,6 +478,10 @@ int fhi_init(int argc, char *argv[])
 
     if (g_ra_kib)
         ring = ring_alloc(&ring_bytes);
+    if (g_verify) {
+        g_vbuf = AllocSysMemory(ALLOC_FIRST, 64u * 1024u, NULL);
+        printf("udpfs_fhi: DIAG verify on (log %u reads), scratch %p\n", (unsigned)g_verify, g_vbuf);
+    }
     if (g_ballast_kib) {
         void *b = AllocSysMemory(ALLOC_FIRST, g_ballast_kib * 1024u, NULL);
         printf("udpfs_fhi: DIAG ballast %u KiB at %p, IOP free now %u B (largest %u B)\n", (unsigned)g_ballast_kib, b,
