@@ -46,6 +46,14 @@
 #define CONN_STALL_MIN_US     2000000u /* R17 floor */
 #define CONN_STALL_CAP_US     3000000u
 #define CONN_DUPTHRESH   3
+/* M3 payload re-probe: after a resume adopted a payload below the highest
+ * one this connection ever adopted (ceil_p), one HELLO at ceil_p, epoch + 1,
+ * once the link has been healthy (no stall) and idle for CONN_UPPROBE_US;
+ * unanswered attempts back off x2 up to CONN_UPPROBE_MAX_SHIFT. */
+#define CONN_UPPROBE_US        30000000u
+#define CONN_UPPROBE_MAX_SHIFT 3
+#define CONN_UPPROBE_WAIT_MIN_US 300000u /* answer wait: max(this, 3 x SRTT), */
+#define CONN_UPPROBE_WAIT_MAX_US 1000000u /* capped at this */
 #define CONN_MAX_WAIT_US 1000000u      /* conn_poll never asks to sleep longer */
 
 /* Results. */
@@ -93,6 +101,7 @@ typedef struct
     uint32_t data_rx, dup_rx, unposted, stale_epoch, discarded;
     uint32_t hellos_tx, stalls, resumes, sessions_lost, reissued, reprobes;
     uint32_t sack_retx;      /* fast retransmits marked by SACK holes (subset of retx) */
+    uint32_t upprobes, upprobe_ok; /* M3 payload re-probes sent / answered */
     uint32_t srtt_us, rto_us;
     uint32_t peer_ip;       /* snapshot under the same lock as the counters */
     uint16_t payload;
@@ -167,6 +176,11 @@ typedef struct
     uint16_t hold_port;
     uint32_t hold_ip, hold_us;
     uint32_t settle_us, hello_next_us, hello_start_us;
+    /* M3 payload re-probe (state UP only) */
+    uint16_t ceil_p;    /* highest payload adopted on this connection */
+    uint8_t upprobing;  /* a re-probe HELLO is out; new request packets wait */
+    uint8_t up_sent, up_epoch, up_shift;
+    uint32_t up_at_us, up_deadline_us;
 
     /* receive side */
     rxmap_t rx;

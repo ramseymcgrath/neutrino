@@ -44,5 +44,9 @@ int _start(int argc, char *argv[])
     fhi_init(argc, argv); /* ra= mtu= rlim= */
 #endif
 
+    /* Always resident, whatever the init result: a failed init may leave
+     * the network thread, its alarm and the udp_bind _ist hook live, all
+     * pointing into this module (see udprdma_destroy). Failed variants are
+     * inert (no device / exports that return errors). */
     return MODULE_RESIDENT_END;
 }

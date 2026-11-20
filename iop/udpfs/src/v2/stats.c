@@ -79,6 +79,7 @@ int stats_format(char *buf, uint32_t len, const nstat_t *s)
     put_kv(&w, "ring", s->ring_kb);
     put_kv(&w, "ringsz", s->ringsz_kb);
     put_kv(&w, "mem", s->mem_kb);
+    put_kv(&w, "pl", s->pl);
     return finish(&w, buf, len);
 }
 

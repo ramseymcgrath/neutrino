@@ -278,8 +278,12 @@ void udprdma_destroy(udprdma_socket_t *s)
     if (s == NULL)
         return;
     conn_stop(&s->c);
-    /* ministack cannot unbind; the network thread stays (module exit only
-     * happens when the connect failed and the module unloads). */
+    /* Inert, not freed: ministack cannot unbind (the _ist hook stays
+     * registered with s as its argument) and the network thread and its
+     * alarm stay. So s must outlive the module's code: every udpfs variant
+     * returns MODULE_RESIDENT_END even when the connect failed (main.c),
+     * and a stopped conn ignores packets and sleeps CONN_MAX_WAIT_US per
+     * poll. Never unload a module that called udprdma_create. */
 }
 
 int udprdma_connect(udprdma_socket_t *s, uint16_t hint, uint32_t timeout_ms)
@@ -337,12 +341,23 @@ int udprdma_connect(udprdma_socket_t *s, uint16_t hint, uint32_t timeout_ms)
     }
     conn_start(&s->c, hint);
     t0 = op_now(s);
-    while (conn_state(&s->c) != CONN_S_UP) {
-        if (op_now(s) - t0 >= timeout_ms * 1000u) {
-            conn_stop(&s->c);
-            return UDPRDMA_ERR_TIMEOUT;
+    {
+        /* timeout_ms 0: wait without limit (udpfs_fhi, I1). Elapsed time
+         * is counted in 20 ms steps, not from the 32-bit us clock, so a
+         * wait past 71 minutes does not wrap. */
+        uint32_t waited_ms = 0, logged_ms = 0;
+        while (conn_state(&s->c) != CONN_S_UP) {
+            if (timeout_ms != 0 && op_now(s) - t0 >= timeout_ms * 1000u) {
+                conn_stop(&s->c);
+                return UDPRDMA_ERR_TIMEOUT;
+            }
+            DelayThread(20 * 1000);
+            waited_ms += 20;
+            if (waited_ms - logged_ms >= 10000u) {
+                logged_ms = waited_ms;
+                printf("udprdma: waiting for server (%u s)\n", (unsigned)(waited_ms / 1000u));
+            }
         }
-        DelayThread(20 * 1000);
     }
     stats_up_start(&s->up, op_now(s)); /* first connect only */
     M_DEBUG("udprdma: session %08x up, payload %u\n", id, s->c.payload);
@@ -594,6 +609,7 @@ void udprdma_stats_tick(udprdma_socket_t *s)
     ns.to = cs.timeouts;
     ns.reconn = cs.resumes;
     ns.srtt_ms = cs.srtt_us / 1000u;
+    ns.pl = cs.payload;
     if (g_stats_hook)
         g_stats_hook(g_stats_hook_ctx, &ns);
 

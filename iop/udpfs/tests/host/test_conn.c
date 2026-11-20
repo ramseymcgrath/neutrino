@@ -432,6 +432,180 @@ static void test_cancel_keeps_r13(void)
     CHECK_EQ(conn_send(&C, b, ah, 8, NULL, 0, 1), CONN_OK);
 }
 
+/* One server ACK (any epoch). */
+static void srv_ack(uint8_t epoch, uint16_t trig, uint16_t cum)
+{
+    uint8_t b[64];
+    w2_ack_t a;
+    memset(&a, 0, sizeof(a));
+    a.seq = trig;
+    a.cum = cum;
+    a.rwnd = W2_MAX_WINDOW;
+    a.epoch = epoch;
+    rx(b, (uint32_t)w2_ack_encode(b, &a), SRV_IP, SRV_PORT);
+}
+
+/* M1: stale-epoch ACKs from the peer do not hold off stall detection. */
+static void test_stale_epoch_does_not_delay_stall(void)
+{
+    uint8_t ah[8] = {0x14, 0, 0, 0, 0, 0, 0, 0};
+    uint32_t id, t0;
+    up();
+    CHECK(conn_post(&C, NULL, 0, NULL, 0, &id) >= 0);
+    CHECK_EQ(conn_send(&C, id, ah, 8, NULL, 0, 0), CONN_OK);
+    t0 = now;
+    poll_at(t0 + 1000);
+    for (now = t0 + 1000; conn_state(&C) == CONN_S_UP && now < t0 + 10000000;) {
+        srv_ack((uint8_t)(C.epoch - 1), 0, 0);
+        poll_at(now + 50000);
+    }
+    CHECK_EQ(conn_state(&C), CONN_S_RESUMING);
+    CHECK(now - t0 <= CONN_STALL_CAP_US + 100000);
+    CHECK(C.st.stale_epoch > 0);
+}
+
+/* A resume that settled on 1152, then the request completes. */
+static uint32_t degraded_idle(void)
+{
+    static uint8_t buf[64];
+    uint8_t e, ah[8] = {0x26, 0, 0, 0, 3, 0, 0, 0};
+    uint16_t p = 0;
+    uint32_t id, rl;
+    id = stall_with_request(buf, sizeof(buf), 0);
+    while (p != 1152) {
+        poll_at(now + 100000);
+        last_hello(&e, &p);
+    }
+    hello_ack(e, p, 1);
+    poll_at(now + 310000);
+    CHECK_EQ(conn_state(&C), CONN_S_UP);
+    CHECK_EQ(C.payload, 1152);
+    CHECK_EQ(C.ceil_p, 1408);
+    data(1, id, 0, "abc", 3, W2_FLAG_FIRST | W2_FLAG_FIN, ah, 2);
+    srv_ack(C.epoch, 1, 1);
+    CHECK_EQ(conn_take(&C, id, &rl), 3);
+    poll_at(now + 1000);
+    return now;
+}
+
+/* M3: after a degraded resume, one HELLO at the old payload once healthy
+ * and idle; request packets wait for its answer; answered -> adopted. */
+static void test_reprobe_up_answered(void)
+{
+    uint8_t e, e0, ah[8] = {0x14, 0, 0, 0, 0, 0, 0, 0};
+    uint16_t p;
+    uint32_t t0 = degraded_idle(), id;
+    int i, i0, n;
+    e0 = C.epoch;
+    i0 = nsent;
+    poll_at(t0 + CONN_UPPROBE_US - 100000);
+    CHECK_EQ(C.upprobing, 0);
+    CHECK(last_hello(NULL, NULL) < i0); /* not yet */
+    poll_at(t0 + CONN_UPPROBE_US + 1000);
+    poll_at(now + 1000);
+    CHECK_EQ(C.upprobing, 1);
+    i = last_hello(&e, &p);
+    CHECK(i >= i0);
+    CHECK_EQ(e, (uint8_t)(e0 + 1));
+    CHECK_EQ(p, 1408);
+    CHECK_EQ(sent[i].ip, SRV_IP);
+    CHECK_EQ(sent[i].len, W2_DATA_HDR_LEN + 1408u);
+    /* exactly one probe HELLO */
+    for (n = 0, i = i0; i < nsent; i++)
+        n += sent[i].b[0] == W2_T_HELLO;
+    CHECK_EQ(n, 1);
+    /* a request posted meanwhile waits */
+    CHECK(conn_post(&C, NULL, 0, NULL, 0, &id) >= 0);
+    CHECK_EQ(conn_send(&C, id, ah, 8, NULL, 0, 0), CONN_OK);
+    i0 = nsent;
+    poll_at(now + 100000);
+    CHECK_EQ(nsent, i0);
+    /* a wrong-size answer is ignored; the right one is adopted */
+    hello_ack(e, 1280, 1);
+    CHECK_EQ(C.payload, 1152);
+    hello_ack(e, 1408, 1);
+    CHECK_EQ(conn_state(&C), CONN_S_UP);
+    CHECK_EQ(C.payload, 1408);
+    CHECK_EQ(C.epoch, e);
+    CHECK_EQ(C.upprobing, 0);
+    CHECK_EQ(C.st.upprobe_ok, 1);
+    CHECK_EQ(C.st.sessions_lost, 0);
+    poll_at(now + 1000);
+    for (n = 0, i = i0; i < nsent; i++) {
+        w2_data_t d;
+        if (w2_data_decode(sent[i].b, sent[i].len, &d) == W2_OK && d.request_id == id && d.seq == 1 &&
+            d.epoch == e)
+            n++;
+    }
+    CHECK_EQ(n, 1);
+    /* back at the ceiling: no further probes */
+    conn_cancel(&C, id);
+    srv_ack(C.epoch, 1, 1);
+    i0 = nsent;
+    poll_at(now + 4 * CONN_UPPROBE_US);
+    poll_at(now + 4 * CONN_UPPROBE_US);
+    CHECK(last_hello(NULL, NULL) < i0);
+}
+
+/* M3: an unanswered re-probe releases the held request at the old epoch
+ * and backs off; a resumed = 0 answer is a session loss (R14b). */
+static void test_reprobe_up_unanswered_and_lost(void)
+{
+    uint8_t e, e0, ah[8] = {0x14, 0, 0, 0, 0, 0, 0, 0};
+    uint16_t p;
+    uint32_t t0 = degraded_idle(), id, t1, rl;
+    int i, i0, n;
+    e0 = C.epoch;
+    poll_at(t0 + CONN_UPPROBE_US + 1000);
+    CHECK_EQ(C.upprobing, 1);
+    CHECK(conn_post(&C, NULL, 0, NULL, 0, &id) >= 0);
+    CHECK_EQ(conn_send(&C, id, ah, 8, NULL, 0, 0), CONN_OK);
+    i0 = nsent;
+    poll_at(now + CONN_UPPROBE_WAIT_MAX_US + 1000);
+    poll_at(now + 1000);
+    CHECK_EQ(C.upprobing, 0);
+    CHECK_EQ(C.payload, 1152);
+    CHECK_EQ(C.epoch, e0);
+    for (n = 0, i = i0; i < nsent; i++) {
+        w2_data_t d;
+        if (w2_data_decode(sent[i].b, sent[i].len, &d) == W2_OK && d.request_id == id && d.epoch == e0)
+            n++;
+    }
+    CHECK_EQ(n, 1); /* released at the old epoch */
+    /* finish it */
+    data(2, id, 0, NULL, 0, W2_FLAG_FIRST | W2_FLAG_FIN, ah, 2);
+    srv_ack(C.epoch, 2, 2);
+    CHECK(conn_take(&C, id, &rl) >= 0);
+    /* backoff: the next attempt only after 2 x CONN_UPPROBE_US */
+    t1 = now;
+    i0 = nsent;
+    poll_at(t1 + CONN_UPPROBE_US + 1000);
+    CHECK_EQ(C.upprobing, 0);
+    poll_at(t1 + 2 * CONN_UPPROBE_US + 1000);
+    CHECK_EQ(C.upprobing, 1);
+    last_hello(&e, &p);
+    CHECK_EQ(e, (uint8_t)(e0 + 1));
+    CHECK_EQ(C.st.upprobes, 2);
+    /* resumed = 0: the server lost the session */
+    hello_ack(e, 1408, 0);
+    CHECK_EQ(conn_state(&C), CONN_S_UP);
+    CHECK_EQ(C.payload, 1408);
+    CHECK_EQ(C.st.sessions_lost, 1);
+    CHECK_EQ(conn_session_gen(&C), 1);
+}
+
+/* M3: a connection that never had a larger payload never re-probes. */
+static void test_no_reprobe_at_ceiling(void)
+{
+    int i0;
+    up();
+    i0 = nsent;
+    poll_at(now + 3 * CONN_UPPROBE_US);
+    poll_at(now + 3 * CONN_UPPROBE_US);
+    CHECK_EQ(C.st.upprobes, 0);
+    CHECK(last_hello(NULL, NULL) < i0);
+}
+
 int main(void)
 {
     RUN(test_cancel_pinned_and_late_data);
@@ -441,5 +615,9 @@ int main(void)
     RUN(test_hold_then_lost);
     RUN(test_hold_then_reissue);
     RUN(test_cancel_keeps_r13);
+    RUN(test_stale_epoch_does_not_delay_stall);
+    RUN(test_reprobe_up_answered);
+    RUN(test_reprobe_up_unanswered_and_lost);
+    RUN(test_no_reprobe_at_ceiling);
     return DONE("test_conn");
 }

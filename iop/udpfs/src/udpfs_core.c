@@ -19,7 +19,21 @@
 #include "udprdma.h"
 #include "main.h"
 
-#define CONNECT_TIMEOUT_MS 5000
+/*
+ * Connect wait (I1). udpfs_fhi is loaded in-game, again after every IOP
+ * reboot the game does; giving up there leaves the game with no disc,
+ * which is worse than waiting out a WAN gap, so it waits without limit.
+ * udpfs_bd (the udpbd alternative) loads with env LE and EE, so the same
+ * binary also reloads in-game: no limit either. udpfs_ioman only runs in
+ * the loader (env LE), where a bounded wait lets Neutrino report the
+ * failure and return instead of hanging on a server that is down; 15 s
+ * rides out a short WAN blip at launch.
+ */
+#if defined(FEATURE_UDPFS_FHI) || defined(FEATURE_UDPFS_BD)
+#define CONNECT_TIMEOUT_MS 0 /* no limit */
+#else
+#define CONNECT_TIMEOUT_MS 15000
+#endif
 #define MAX_WRITE_MSG      (64 * 1024) /* spec: writes of <= 64 KiB recommended */
 
 static udprdma_socket_t *g_socket = NULL;

@@ -37,6 +37,7 @@
 
 static hostconn_t H;
 static uint32_t opt_depth = 4, opt_chunk = 65536;
+static uint32_t opt_connect_ms = 10000; /* --connect-timeout, 0 = no limit (fhi) */
 static uint64_t opt_hook_at = ~0ull;
 static const char *opt_hook_cmd;
 static int opt_expect_lost;
@@ -314,7 +315,7 @@ static int cmd_nstat(uint16_t port)
     memset(&ns, 0, sizeof(ns));
     ns.up_s = 5; ns.rd = 10; ns.rd_kb = 640; ns.hit = 7; ns.miss = 3; ns.pf = 12; ns.retx = 4;
     ns.sack = 2; ns.to = 1; ns.reconn = 0; ns.srtt_ms = 38; ns.stallmax_ms = 250;
-    ns.ring_kb = 512; ns.ringsz_kb = 768; ns.mem_kb = 812;
+    ns.ring_kb = 512; ns.ringsz_kb = 768; ns.mem_kb = 812; ns.pl = 1408;
     buf[0] = buf[1] = ' ';
     off = 2;
     n = stats_format_event(buf + off, sizeof(buf) - off, "stall", 1, 0);
@@ -366,6 +367,8 @@ int main(int argc, char **argv)
             opt_hook_at = strtoull(argv[++i], NULL, 0);
         } else if (!strcmp(argv[i], "--hook-cmd") && i + 1 < argc) {
             opt_hook_cmd = argv[++i];
+        } else if (!strcmp(argv[i], "--connect-timeout") && i + 1 < argc) {
+            opt_connect_ms = (uint32_t)strtoul(argv[++i], NULL, 0); /* 0 = no limit */
         } else if (!strcmp(argv[i], "--expect-lost")) {
             opt_expect_lost = 1;
         } else {
@@ -375,7 +378,7 @@ int main(int argc, char **argv)
     }
     if (i >= argc)
         return 2;
-    if (hc_open(&H, ip, port, hint, 10000) != 0) {
+    if (hc_open(&H, ip, port, hint, opt_connect_ms) != 0) {
         fprintf(stderr, "connect failed\n");
         return 1;
     }

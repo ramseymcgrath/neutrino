@@ -29,6 +29,7 @@ typedef struct
     uint32_t ring_kb;     /* ring: KiB of the read-ahead ring in use */
     uint32_t ringsz_kb;   /* ringsz: read-ahead ring size */
     uint32_t mem_kb;      /* mem: IOP free KiB at module start */
+    uint32_t pl;          /* pl: current max payload (bytes after the DATA header; M3) */
 } nstat_t;
 
 /*

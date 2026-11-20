@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <time.h>
@@ -129,7 +130,7 @@ int hc_open(hostconn_t *h, uint32_t disc_ip, uint16_t disc_port, uint16_t hint, 
     conn_ops_t ops;
     struct sockaddr_in a;
     int rcv = 4 << 20;
-    uint32_t t0;
+    uint32_t t0, logged;
 
     memset(h, 0, sizeof(*h));
     h->fd = socket(AF_INET, SOCK_DGRAM, 0);
@@ -172,13 +173,20 @@ int hc_open(hostconn_t *h, uint32_t disc_ip, uint16_t disc_port, uint16_t hint, 
     conn_start(&h->c, hint);
 
     t0 = h_now(NULL);
+    logged = 0;
     pthread_mutex_lock(&h->wmu);
     while (conn_state(&h->c) != CONN_S_UP) {
         struct timespec ts;
-        if (h_now(NULL) - t0 > timeout_ms * 1000u) {
+        uint32_t el = h_now(NULL) - t0;
+        if (timeout_ms != 0 && el > timeout_ms * 1000u) {
             pthread_mutex_unlock(&h->wmu);
             conn_stop(&h->c);
             return -1;
+        }
+        /* As udprdma_connect on the IOP: a line every 10 s while waiting. */
+        if (el / 10000000u > logged) {
+            logged = el / 10000000u;
+            fprintf(stderr, "udprdma: waiting for server (%u s)\n", (unsigned)(el / 1000000u));
         }
         clock_gettime(CLOCK_REALTIME, &ts);
         ts.tv_nsec += 50 * 1000000L;

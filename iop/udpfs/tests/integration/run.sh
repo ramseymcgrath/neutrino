@@ -235,7 +235,7 @@ echo "--- sink lines (ps2.client.* and nstat_dropped)"
 grep -E "ps2\.client\.|nstat_dropped" "$WORK/statsd.out" | sort | uniq -c
 G() { grep -c -E "^ps2\.client\.$1:$2\|g\|#session:[0-9a-f]+\$" "$WORK/statsd.out"; }
 ok=1
-for kv in up:5 rd:10 rdkb:640 hit:7 miss:3 pf:12 retx:4 sack:2 to:1 reconn:0 srtt:38 stallmax:250 ring:512 ringsz:768 mem:812; do
+for kv in up:5 rd:10 rdkb:640 hit:7 miss:3 pf:12 retx:4 sack:2 to:1 reconn:0 srtt:38 stallmax:250 ring:512 ringsz:768 mem:812 pl:1408; do
   # sent twice (datagrams 1 and 2); up and srtt differ between them
   [ "$(G "${kv%%:*}" "${kv##*:}")" -ge 1 ] || { echo "missing gauge $kv"; ok=0; }
 done
@@ -247,6 +247,35 @@ grep -q 'udpfsd.nstat_dropped:1|c|#reason:unterminated' "$WORK/statsd.out" || { 
 if [ $RC = 0 ] && [ $ok = 1 ]; then pass 12; else fail 12; fi
 "$WORK/server.sh"
 fi # nstat
+
+if [ -z "${ONLY:-}" ] || [ "${ONLY:-}" = connect ]; then
+# I1: udpfs_fhi waits for the server without limit (every IOP reboot
+# reconnects). The WAN proxy is blackholed for 7 s before the client
+# starts: the old 5 s cap fails, no limit connects once the hole ends.
+head -c $((1 * MIB)) /dev/urandom > "$ROOT/small.bin"
+SMALL_SHA=$(sha256sum "$ROOT/small.bin" | cut -d' ' -f1)
+echo "=== 13a. connect with the old 5 s cap through a 7 s blackhole: fails"
+start_proxy $WAN
+bash -c "printf 'blackhole 7000' > /dev/udp/127.0.0.1/$CTL"
+if run --disc 127.0.0.1:$PD --connect-timeout 5000 read small.bin "$WORK/out13a" >"$WORK/13a.log" 2>&1; then
+  cat "$WORK/13a.log"; fail 13a
+else
+  grep -q 'connect failed' "$WORK/13a.log" && pass 13a || { cat "$WORK/13a.log"; fail 13a; }
+fi
+stop_proxy
+echo "=== 13b. connect without limit through a 12 s blackhole, then read 1 MiB"
+start_proxy $WAN
+bash -c "printf 'blackhole 12000' > /dev/udp/127.0.0.1/$CTL"
+T0=$(date +%s)
+OUT=$(run --disc 127.0.0.1:$PD --connect-timeout 0 read small.bin "$WORK/out13b" 2>&1); RC=$?
+T1=$(date +%s)
+echo "$OUT" | grep -E 'waiting for server|connected:|resumes='
+S=$(sha256sum "$WORK/out13b" 2>/dev/null | cut -d' ' -f1)
+echo "13b took $((T1 - T0)) s, sha256 $S"
+if [ $RC = 0 ] && [ "$S" = "$SMALL_SHA" ] && [ $((T1 - T0)) -ge 11 ] && \
+   echo "$OUT" | grep -q 'waiting for server (10 s)'; then pass 13b; else echo "$OUT" | tail -5; fail 13b; fi
+stop_proxy
+fi # connect
 
 if [ "${EXTRA:-0}" = 1 ] || [ "${ONLY:-}" = extra ]; then
   echo "=== info: Go reference client (udpfs2client), same WAN proxy, 64 KiB x depth 4"

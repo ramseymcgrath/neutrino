@@ -413,15 +413,22 @@ int fhi_init(int argc, char *argv[])
     ef_info.bits = 0;
     g_fill_ef = CreateEventFlag(&ef_info);
     if (g_sema < 0 || g_kick < 0 || g_fill_ef < 0) {
-        M_DEBUG("udpfs_fhi: failed to create semaphores\n");
+        /* Failed but inert (g_sema < 0: fhi_read/fhi_write return 0).
+         * Stays resident: the export table is registered (main.c). */
+        printf("udpfs_fhi: failed to create semaphores\n");
         delete_sync(); /* whichever were created */
-        return MODULE_NO_RESIDENT_END;
+        return MODULE_RESIDENT_END;
     }
 
-    ret = udpfs_core_init();
+    ret = udpfs_core_init(); /* waits for the server without limit */
     if (ret < 0) {
+        /* Only on a local failure (socket, thread). The network thread,
+         * its alarm and the udp_bind _ist hook may be live and point into
+         * this module, so it must stay resident (udprdma_destroy); with
+         * g_sema < 0 the exports are inert. */
+        printf("udpfs_fhi: init failed (%d); inert\n", ret);
         delete_sync();
-        return MODULE_NO_RESIDENT_END;
+        return MODULE_RESIDENT_END;
     }
     g_gen = udprdma_session_gen(udpfs_core_socket());
 

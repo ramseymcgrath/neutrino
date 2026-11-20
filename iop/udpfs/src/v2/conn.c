@@ -171,6 +171,12 @@ static void adopt(conn_t *c, uint8_t epoch, uint16_t p, uint32_t ip, uint16_t po
     c->state = CONN_S_UP;
     reset_transport(c, now);
     c->last_rx_us = now;
+    if (p > c->ceil_p)
+        c->ceil_p = p;
+    if (c->upprobing || p >= c->ceil_p)
+        c->up_shift = 0; /* answered, or nothing to regain */
+    c->upprobing = 0;
+    c->up_at_us = now + (CONN_UPPROBE_US << c->up_shift);
     if (was == CONN_S_RESUMING) {
         c->st.resumes++;
         if (!resumed) {
@@ -191,6 +197,7 @@ static void begin_resume(conn_t *c, uint32_t now)
 {
     /* R14e: HELLO with epoch + 1, the agreed payload, every 300 ms. */
     c->state = CONN_S_RESUMING;
+    c->upprobing = 0;
     c->hello_epoch = (uint8_t)(c->epoch + 1);
     c->resume_p = c->payload;
     c->resume_step = 0;
@@ -325,11 +332,11 @@ static void rx_data(conn_t *c, void *rx, const uint8_t *h, uint32_t len, uint32_
     enter(c);
     if (!peer_ok(c, ip, port))
         goto out;
-    c->last_rx_us = now;
     if (d.epoch != c->epoch) {
         c->st.stale_epoch++;
         goto out;
     }
+    c->last_rx_us = now; /* only current-epoch traffic proves the link (M1) */
     if (hb + d.data_len > c->max_probe)
         goto out;
     r = rxmap_check(&c->rx, d.seq);
@@ -452,11 +459,11 @@ static void rx_ack(conn_t *c, const uint8_t *h, uint32_t len, uint32_t ip, uint1
     enter(c);
     if (!peer_ok(c, ip, port))
         goto out;
-    c->last_rx_us = now;
     if (a.epoch != c->epoch) {
         c->st.stale_epoch++;
         goto out;
     }
+    c->last_rx_us = now; /* only current-epoch traffic proves the link (M1) */
     c->st.acks_rx++;
     c->peer_rwnd = a.rwnd;
     sp = span(c);
@@ -547,6 +554,21 @@ static void rx_hello(conn_t *c, const uint8_t *h, uint32_t len, uint32_t ip, uin
             c->settling = 1;
             c->settle_us = now + CONN_HELLO_INTERVAL_US;
             c->pending_wake |= CONN_WAKE_NET;
+        }
+    } else if (c->state == CONN_S_UP && c->upprobing) {
+        /* M3: the re-probe was answered: the path carries ceil_p again.
+         * Nothing was outstanding when it went out (new request packets
+         * waited for this answer), so the reset loses nothing. */
+        if (hh.epoch != c->up_epoch || p != c->ceil_p || !ok_len || ip != c->peer_ip ||
+            port != c->peer_port)
+            goto out;
+        c->st.upprobe_ok++;
+        adopt(c, hh.epoch, p, ip, port, 1, now);
+        if (!(hh.flags & W2_HELLO_FLAG_RESUMED)) {
+            /* A server that lost the session answered (R14b): as a resume. */
+            c->st.sessions_lost++;
+            c->session_gen++;
+            fail_all(c, CONN_ESESSION);
         }
     } else if (c->state == CONN_S_RESUMING) {
         if (hh.epoch != c->hello_epoch || p != c->resume_p || !ok_len)
@@ -762,6 +784,27 @@ static int next_tx(conn_t *c, uint32_t now, txd_t *t)
     }
     if (c->state != CONN_S_UP)
         return 0;
+    /* 3b. M3 payload re-probe: one HELLO, unicast to the peer. */
+    if (c->upprobing && !c->up_sent) {
+        w2_hello_t h;
+        c->up_sent = 1;
+        h.ack = 0;
+        h.service_id = W2_SERVICE_ID;
+        h.version = W2_VERSION;
+        h.session_id = c->session_id;
+        h.max_payload = c->ceil_p;
+        h.flags = 0;
+        h.server_window = 0;
+        h.epoch = c->up_epoch;
+        h.pad_len = (uint32_t)c->ceil_p - 8; /* UDP payload = 14 + P */
+        t->hlen = (uint32_t)w2_hello_encode(c->txhdr, &h);
+        t->data = NULL;
+        t->dlen = h.pad_len;
+        t->ip = c->peer_ip;
+        t->port = c->peer_port;
+        c->st.hellos_tx++;
+        return 1;
+    }
     /* 4. Retransmissions (SACK holes, RTO). */
     for (i = 0; i < span(c); i++) {
         uint16_t seq = w2_seq_add(c->una, i);
@@ -774,8 +817,10 @@ static int next_tx(conn_t *c, uint32_t now, txd_t *t)
             return 1;
         }
     }
-    /* 5. New request packets, in request order, inside the window. */
-    {
+    /* 5. New request packets, in request order, inside the window. While a
+     * re-probe is out they wait (at most CONN_UPPROBE_WAIT_MAX_US): if the
+     * server adopts the probe's epoch, packets of the old one are dropped. */
+    if (!c->upprobing) {
         uint16_t w = c->peer_rwnd ? c->peer_rwnd : 1;
         conn_slot_t *best = NULL;
         if (w > CONN_TX_WIN)
@@ -909,6 +954,42 @@ static uint32_t run_timers(conn_t *c, uint32_t now)
             return 0;
         }
         CONSIDER(dl);
+    }
+    if (c->upprobing) {
+        if (due(now, c->up_deadline_us)) {
+            /* Unanswered: the path does not carry ceil_p yet; try again
+             * later. (Had the probe reached the server and only its answer
+             * been lost, the server is one epoch ahead: the next request
+             * stalls and the resume, whose first HELLO is epoch + 1 at the
+             * current payload, re-aligns both sides; R14c.) */
+            c->upprobing = 0;
+            if (c->up_shift < CONN_UPPROBE_MAX_SHIFT)
+                c->up_shift++;
+            c->up_at_us = now + (CONN_UPPROBE_US << c->up_shift);
+            c->pending_wake |= CONN_WAKE_NET; /* release held requests */
+            return 0;
+        }
+        CONSIDER(c->up_deadline_us);
+    } else if (c->payload < c->ceil_p) {
+        if (due(now, c->up_at_us)) {
+            if (!outstanding(c) && span(c) == 0 && c->ackq_n == 0 && !c->delack_on) {
+                uint32_t w = 3 * c->rto.srtt_us;
+                if (w < CONN_UPPROBE_WAIT_MIN_US)
+                    w = CONN_UPPROBE_WAIT_MIN_US;
+                if (w > CONN_UPPROBE_WAIT_MAX_US)
+                    w = CONN_UPPROBE_WAIT_MAX_US;
+                c->upprobing = 1;
+                c->up_sent = 0;
+                c->up_epoch = (uint8_t)(c->epoch + 1);
+                c->up_deadline_us = now + w;
+                c->st.upprobes++;
+                c->pending_wake |= CONN_WAKE_NET;
+                return 0;
+            }
+            c->up_at_us = now; /* busy: stay due (no 32-bit wrap) */
+        } else {
+            CONSIDER(c->up_at_us);
+        }
     }
 #undef CONSIDER
     return wait;
