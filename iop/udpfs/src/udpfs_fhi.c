@@ -21,7 +21,6 @@
 
 #include <errno.h>
 #include <stdint.h>
-#include <string.h>
 #include <sysmem.h>
 #include <thbase.h>
 #include <thsemap.h>
@@ -281,11 +280,13 @@ log:
             }
         /* where does the bad data come from: search the good chunk for 16 bad bytes */
         if (rel + 16 <= cl)
-            for (k = 0; k + 16 <= cl; k += 4)
-                if (memcmp(g_vbuf + k, b + bad, 16) == 0) {
+            for (k = 0; k + 16 <= cl && shift == 99999; k += 4) {
+                uint32_t q;
+                for (q = 0; q < 16 && g_vbuf[k + q] == b[bad + q]; q++)
+                    ;
+                if (q == 16)
                     shift = (int)k - (int)rel;
-                    break;
-                }
+            }
         for (si = 0; si < g_rp.ra.nslots; si++) {
             const ra_slot_t *rs = &g_rp.ra.slot[si];
             if (rs->fid == (uint32_t)h && lsn >= rs->lsn && lsn < rs->lsn + rs->nsect) {
