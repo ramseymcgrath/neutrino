@@ -114,31 +114,24 @@ void smap_fifo_read(uint16_t offset, void *dst, uint32_t bytes)
     SMAP_REG16(SMAP_R_RXFIFO_RD_PTR) = g_current_frame_ptr + offset;
 
     if (bytes >= 64) {
-        /* DMA path: absorbs _fifo_to_mem logic from udprdma.c */
-        /* Try exact-fit with large blocks (most efficient, no PIO needed) */
-        if (bytes >= 512 && g_dma_max_block_size >= 512 && (bytes & 511) == 0) {
-            dma_bytes = bytes;
-            bcr = (bytes >> 9) << 16 | 128;   /* 512-byte = 128-word blocks */
-        } else if (bytes >= 256 && g_dma_max_block_size >= 256 && (bytes & 255) == 0) {
-            dma_bytes = bytes;
-            bcr = (bytes >> 8) << 16 | 64;    /* 256-byte = 64-word blocks */
-        } else if (bytes >= 128 && (bytes & 127) == 0) {
-            dma_bytes = bytes;
-            bcr = (bytes >> 7) << 16 | 32;    /* 128-byte = 32-word blocks */
-        }
-        /* Partial fit: DMA floor portion with 128-byte blocks, PIO the rest */
-        else if (bytes >= 128) {
+        /* DMA path. RX DMA uses only 128-byte slices (Sony's original block
+         * size; 64 for small tails). With 256-byte slices (1280-byte udpfs
+         * v2 payloads), some frames were consumed without their payload
+         * reaching RAM: the destination kept its old contents
+         * (read-ahead corruption, 2026-11-20). */
+        if (bytes >= 128) {
             dma_bytes = bytes & ~127;
-            bcr = (dma_bytes >> 7) << 16 | 32;
-        }
-        /* Small data: 64-byte blocks + PIO */
-        else {
+            bcr = (dma_bytes >> 7) << 16 | 32; /* 128-byte = 32-word blocks */
+        } else {
             dma_bytes = bytes & ~63;
             bcr = (dma_bytes >> 6) << 16 | 16; /* 64-byte = 16-word blocks */
         }
 
-        if (dma_bytes > 0)
-            dev9DmaTransfer(1, dst, bcr, DMAC_TO_MEM);
+        if (dma_bytes > 0 && dev9DmaTransfer(1, dst, bcr, DMAC_TO_MEM) < 0) {
+            /* DMA not done: PIO everything from the frame offset instead. */
+            SMAP_REG16(SMAP_R_RXFIFO_RD_PTR) = g_current_frame_ptr + offset;
+            dma_bytes = 0;
+        }
     }
 
     /* PIO remaining bytes (u32 chunks, then u16 for trailing 2 bytes) */

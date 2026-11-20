@@ -251,7 +251,7 @@ uint32_t fhi_size(int file_handle)
  * log the first N reads and every mismatch. */
 static void verify_read(int32_t h, const void *buf, uint32_t sec, uint32_t cnt, int ret, int hit)
 {
-    uint32_t off, n, j, bad = 0xFFFFFFFFu;
+    uint32_t off, n = 0, j, bad = 0xFFFFFFFFu, boff = 0;
     int r = 0;
     if (g_vbuf == NULL || ret <= 0)
         goto log;
@@ -263,13 +263,14 @@ static void verify_read(int32_t h, const void *buf, uint32_t sec, uint32_t cnt, 
         for (j = 0; j < n * 512u; j++)
             if (g_vbuf[j] != ((const uint8_t *)buf)[off * 512u + j]) {
                 bad = off * 512u + j;
+                boff = off;
                 break;
             }
     }
 log:
     if (bad != 0xFFFFFFFFu) {
         const uint8_t *b = (const uint8_t *)buf;
-        uint32_t chunk = off * 512u, cl = n * 512u, rel = bad - chunk, k, ndiff = 0, last = rel, src = 0;
+        uint32_t chunk = boff * 512u, cl = (cnt - boff > 128u ? 128u : cnt - boff) * 512u, rel = bad - chunk, k, ndiff = 0, last = rel, src = 0;
         int shift = 99999;
         uint32_t lsn = (sec + bad / 512u) >> 2, si;
         g_vmis++;
