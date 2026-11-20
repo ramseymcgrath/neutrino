@@ -21,6 +21,7 @@
 
 #include <errno.h>
 #include <stdint.h>
+#include <string.h>
 #include <sysmem.h>
 #include <thbase.h>
 #include <thsemap.h>
@@ -268,9 +269,35 @@ static void verify_read(int32_t h, const void *buf, uint32_t sec, uint32_t cnt, 
     }
 log:
     if (bad != 0xFFFFFFFFu) {
+        const uint8_t *b = (const uint8_t *)buf;
+        uint32_t chunk = off * 512u, cl = n * 512u, rel = bad - chunk, k, ndiff = 0, last = rel, src = 0;
+        int shift = 99999;
+        uint32_t lsn = (sec + bad / 512u) >> 2, si;
         g_vmis++;
-        printf("udpfs_fhi: VERIFY MISMATCH s=%u n=%u hit=%d byte=%u (mis %u)\n", (unsigned)sec, (unsigned)cnt, hit,
-            (unsigned)bad, (unsigned)g_vmis);
+        for (k = rel; k < cl; k++)
+            if (g_vbuf[k] != b[chunk + k]) {
+                ndiff++;
+                last = k;
+            }
+        /* where does the bad data come from: search the good chunk for 16 bad bytes */
+        if (rel + 16 <= cl)
+            for (k = 0; k + 16 <= cl; k += 4)
+                if (memcmp(g_vbuf + k, b + bad, 16) == 0) {
+                    shift = (int)k - (int)rel;
+                    break;
+                }
+        for (si = 0; si < g_rp.ra.nslots; si++) {
+            const ra_slot_t *rs = &g_rp.ra.slot[si];
+            if (rs->fid == (uint32_t)h && lsn >= rs->lsn && lsn < rs->lsn + rs->nsect) {
+                src = (uint32_t)(g_rp.ra.mem + si * g_rp.ra.slot_bytes) + (lsn - rs->lsn) * 2048u + (bad & 2047u);
+                break;
+            }
+        }
+        printf("udpfs_fhi: VERIFY MISMATCH s=%u n=%u hit=%d byte=%u run=%u ndiff=%u shift=%d src=%x ringcopy=%d bad=%02x%02x%02x%02x%02x%02x%02x%02x good=%02x%02x%02x%02x%02x%02x%02x%02x (mis %u)\n",
+            (unsigned)sec, (unsigned)cnt, hit, (unsigned)bad, (unsigned)(last - rel + 1), (unsigned)ndiff, shift,
+            (unsigned)src, src ? (int)(*(const uint8_t *)src == b[bad]) : -1, b[bad], b[bad + 1], b[bad + 2], b[bad + 3],
+            b[bad + 4], b[bad + 5], b[bad + 6], b[bad + 7], g_vbuf[rel], g_vbuf[rel + 1], g_vbuf[rel + 2],
+            g_vbuf[rel + 3], g_vbuf[rel + 4], g_vbuf[rel + 5], g_vbuf[rel + 6], g_vbuf[rel + 7], (unsigned)g_vmis);
     } else if (g_vlog < g_verify) {
         printf("udpfs_fhi: rd s=%u n=%u ret=%d hit=%d vr=%d ok\n", (unsigned)sec, (unsigned)cnt, ret, hit, r);
     }
