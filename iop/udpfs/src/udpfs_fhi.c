@@ -355,8 +355,9 @@ static void *ring_alloc(uint32_t *bytes)
         want = (want >> 1) - ((want >> 1) % FHI_RA_SLOT);
     }
     *bytes = p ? want : 0;
-    printf("udpfs_fhi: read-ahead ring %u KiB (%u slots), IOP free now %u B\n",
-        (unsigned)(*bytes / 1024u), (unsigned)(*bytes / FHI_RA_SLOT), (unsigned)QueryTotalFreeMemSize());
+    printf("udpfs_fhi: read-ahead ring %u KiB (%u slots), IOP free now %u B (largest %u B)\n",
+        (unsigned)(*bytes / 1024u), (unsigned)(*bytes / FHI_RA_SLOT), (unsigned)QueryTotalFreeMemSize(),
+        (unsigned)QueryMaxFreeMemSize());
     return p;
 }
 
