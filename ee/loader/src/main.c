@@ -658,7 +658,7 @@ int main(int argc, char *argv[])
         // v1 udpfs module talking to the v1 server. Handles opened there are
         // meaningless to the v2 server that udpfs_fhi uses after the reboot,
         // so always reboot into LE and open the files with our udpfs_ioman.
-        if (!strcmp(sys.sBSD, "udpfs") && sys.bQuickBoot) {
+        if (!strncmp(sys.sBSD, "udpfs", 5) && sys.bQuickBoot) {
             printf("INFO: -qb ignored for udpfs (open files via v2 udpfs_ioman)\n");
             sys.bQuickBoot = 0;
         }
