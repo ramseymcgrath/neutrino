@@ -654,6 +654,15 @@ int main(int argc, char *argv[])
         if ((!strcmp(sys.sBSD, "mmce")) || (!strcmp(sys.sBSD, "udpfs")))
             sys.sBSDFS = "no";
 
+        // UDPFS v2 fork: the launcher's IOP (NHDDL passes -qb) runs its own
+        // v1 udpfs module talking to the v1 server. Handles opened there are
+        // meaningless to the v2 server that udpfs_fhi uses after the reboot,
+        // so always reboot into LE and open the files with our udpfs_ioman.
+        if (!strcmp(sys.sBSD, "udpfs") && sys.bQuickBoot) {
+            printf("INFO: -qb ignored for udpfs (open files via v2 udpfs_ioman)\n");
+            sys.bQuickBoot = 0;
+        }
+
         if (!strcmp(sys.sBSDFS, "no")) {
             // Load nothing
         } else if (load_config_file("bsdfs", sys.sBSDFS) < 0) {
