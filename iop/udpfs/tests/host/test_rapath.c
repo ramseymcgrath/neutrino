@@ -30,6 +30,9 @@ static uint32_t slot_limit = MAXREQ; /* transport request slots */
 static int in_worker;                /* the prefetch thread is running */
 static uint32_t demand_waits_on_fill; /* must stay 0: only the worker collects fills */
 static uint32_t file_sect_known;      /* ops.file_sect answer (0 = unknown) */
+static int sum_mode;       /* 1: the server answers RP_BREAD_WANT_SUM with a checksum */
+static int corrupt_every;  /* > 0: every n-th fill lands in the ring with a wrong byte */
+static uint32_t fills_seen, sum_requests;
 static rp_t rp;
 static void worker_once(void);
 
@@ -146,6 +149,19 @@ static int f_wait(void *ctx, uint32_t id, uint32_t timeout_ms, uint32_t *rhl)
     memset(R[i].rhdr, 0, 8);
     R[i].rhdr[0] = 0x26;
     memcpy(R[i].rhdr + 4, &n, 4);
+    if (R[i].hdr[1] & RP_BREAD_WANT_SUM) {
+        sum_requests++;
+        /* Only fills ask for a checksum. */
+        CHECK(R[i].buf >= ring_base && R[i].buf < ring_base + ring_len);
+        if (sum_mode && n) {
+            uint32_t v = rp_sum24(disk + sec * 512u, n);
+            R[i].rhdr[1] = (uint8_t)v;
+            R[i].rhdr[2] = (uint8_t)(v >> 8);
+            R[i].rhdr[3] = (uint8_t)(v >> 16);
+        }
+        if (n && corrupt_every && ++fills_seen % (uint32_t)corrupt_every == 0)
+            R[i].buf[n / 2] ^= 0x40; /* what the console did: wrong bytes in the slot */
+    }
     *rhl = 8;
     fake_now += 1;
     release(i);
@@ -286,6 +302,8 @@ static void setup(uint32_t ring_bytes, uint32_t pf_max)
     demand_waits_on_fill = 0;
     file_sect_known = 0;
     in_worker = 0;
+    sum_mode = corrupt_every = 0;
+    fills_seen = sum_requests = 0;
     disk_fill(1234);
     ring_base = ring;
     ring_len = ring_bytes;
@@ -534,8 +552,135 @@ static void test_fill_slice_and_kicks(void)
     drain();
 }
 
+/* Known answers shared with the server (udpfsd udpfs.Sum24 test). */
+static void test_sum24_vectors(void)
+{
+    static uint8_t d[4096];
+    uint32_t i;
+    for (i = 0; i < sizeof(d); i++)
+        d[i] = (uint8_t)(i * 7 + 3);
+    CHECK_EQ(rp_sum24(d, 4096), 0x215ae5);
+    CHECK_EQ(rp_sum24(d, 4093), 0x21661f);
+    CHECK_EQ(rp_sum24(d, 0), 0xFFFFFF);
+    d[100] ^= 1;
+    CHECK(rp_sum24(d, 4096) != 0x215ae5);
+}
+
+/* A server that sends checksums and a clean ring: every fill is checked
+ * and accepted, behaviour as without checksums. */
+static void test_checksum_clean(void)
+{
+    uint32_t s;
+    int bad = 0;
+    setup(sizeof(ring), 7);
+    sum_mode = 1;
+    for (s = 0; s < 8192; s += 32) {
+        bad += !read_check(s, 32);
+        worker_once();
+    }
+    drain();
+    CHECK_EQ(bad, 0);
+    CHECK(sum_requests > 0);
+    CHECK(rp.st.pf_sum > 0);
+    CHECK_EQ(rp.st.pf_sum, rp.st.pf_ok);
+    CHECK_EQ(rp.st.pf_badsum, 0);
+    CHECK_EQ(rp.pf_off, 0);
+    CHECK(rp.st.hits + rp.st.pending_hits > rp.st.ring_reads * 90 / 100);
+}
+
+/* An older server (no checksum in the reply): fills are accepted unchecked. */
+static void test_checksum_absent(void)
+{
+    uint32_t s;
+    int bad = 0;
+    setup(sizeof(ring), 7);
+    for (s = 0; s < 4096; s += 32) {
+        bad += !read_check(s, 32);
+        worker_once();
+    }
+    drain();
+    CHECK_EQ(bad, 0);
+    CHECK(sum_requests > 0);
+    CHECK_EQ(rp.st.pf_sum, 0);
+    CHECK_EQ(rp.st.pf_badsum, 0);
+    CHECK(rp.st.pf_ok > 0);
+}
+
+/* Rare corruption (1 fill in 40): the bad fill is dropped, the reader
+ * still gets correct data, and read-ahead stays on. */
+static void test_checksum_rare_corruption_recovers(void)
+{
+    uint32_t s;
+    int bad = 0;
+    setup(sizeof(ring), 7);
+    sum_mode = 1;
+    corrupt_every = 40;
+    for (s = 0; s + 32 <= FSECT512; s += 32) {
+        bad += !read_check(s, 32);
+        worker_once();
+    }
+    drain();
+    printf("  rare: fills %u checked %u bad %u off %u direct %u\n", rp.st.pf_issued, rp.st.pf_sum, rp.st.pf_badsum,
+           rp.pf_off, rp.st.direct);
+    CHECK_EQ(bad, 0); /* no wrong byte ever reached the reader */
+    CHECK(rp.st.pf_badsum >= 2);
+    CHECK_EQ(rp.pf_off, 0);
+    CHECK(rp.st.hits + rp.st.pending_hits > rp.st.ring_reads * 80 / 100);
+    CHECK_EQ(bad_copies, 0);
+}
+
+/* Frequent corruption (every 3rd fill): data stays correct and read-ahead
+ * turns itself off; later reads go direct. */
+static void test_checksum_frequent_corruption_backs_off(void)
+{
+    uint32_t s, issued;
+    int bad = 0;
+    setup(sizeof(ring), 7);
+    sum_mode = 1;
+    corrupt_every = 3;
+    for (s = 0; s < 8192; s += 32) {
+        bad += !read_check(s, 32);
+        worker_once();
+    }
+    drain();
+    CHECK_EQ(bad, 0);
+    CHECK(rp.st.pf_badsum >= RP_BADSUM_MIN);
+    CHECK_EQ(rp.pf_off, 1);
+    issued = rp.st.pf_issued;
+    for (; s < 12288; s += 32)
+        bad += !read_check(s, 32);
+    drain();
+    CHECK_EQ(bad, 0);
+    CHECK_EQ(rp.st.pf_issued, issued); /* no prefetch after the back-off */
+}
+
+/* Without the check the same corruption reaches the reader: this is the
+ * failure the checksum exists for (guards the test's own corruption knob). */
+static void test_corruption_undetected_without_checksum(void)
+{
+    uint32_t s;
+    int bad = 0;
+    setup(sizeof(ring), 7);
+    corrupt_every = 3; /* sum_mode 0: server sends no checksum */
+    for (s = 0; s < 8192; s += 32) {
+        int r;
+        memset(buf, 0xEE, 32 * 512u);
+        r = rp_read(&rp, HANDLE, s, buf, 32);
+        bad += r != 32 || memcmp(buf, disk + s * 512u, 32 * 512u) != 0;
+        worker_once();
+    }
+    drain();
+    CHECK(bad > 0);
+}
+
 int main(void)
 {
+    RUN(test_sum24_vectors);
+    RUN(test_checksum_clean);
+    RUN(test_checksum_absent);
+    RUN(test_checksum_rare_corruption_recovers);
+    RUN(test_checksum_frequent_corruption_backs_off);
+    RUN(test_corruption_undetected_without_checksum);
     RUN(test_sequential);
     RUN(test_pending_waits_for_worker);
     RUN(test_worker_gone_makes_progress);

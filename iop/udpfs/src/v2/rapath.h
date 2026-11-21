@@ -94,6 +94,8 @@ typedef struct
     uint32_t direct_slot_waits;   /* direct posts that had to wait for a slot */
     uint32_t max_wait_ms;         /* longest demand read */
     uint32_t rd_kb;               /* KiB returned by successful demand reads */
+    uint32_t pf_sum;              /* fills whose reply carried a checksum */
+    uint32_t pf_badsum;           /* of those, fills dropped for a wrong checksum */
 } rp_stats_t;
 
 typedef struct
@@ -111,6 +113,24 @@ typedef struct
 #define RP_PF_MAX(n) ((n) - RP_DIRECT_DEPTH - RP_MUT_SLOTS - RP_ZOMBIE_SLACK)
 #define RP_DIRECT_CHUNK (64u * 1024u) /* direct read request size */
 
+/*
+ * Fill checksum. A prefetch BREAD sets RP_BREAD_WANT_SUM in the request's
+ * reserved byte (offset 1); a server that knows it answers with
+ * rp_sum24(data) in the RESULT_REPLY's three reserved bytes (offsets 1..3,
+ * little-endian, never 0; 0 = no checksum, e.g. an older server). The
+ * worker checks it before the slot becomes visible: a fill that fails is
+ * dropped (its range is then read directly, the path that never goes
+ * through ring memory). Prefetching stops for the session once at least
+ * RP_BADSUM_MIN fills failed and they are more than 1 in RP_BADSUM_RATIO
+ * of the checked fills.
+ */
+#define RP_BREAD_WANT_SUM 0x01
+#define RP_BADSUM_MIN     4u
+#define RP_BADSUM_RATIO   16u
+/* len bytes at buf (4-aligned; a tail of len % 4 bytes counts as a
+ * zero-padded word). Word-wise Fletcher folded to 24 bits, never 0. */
+uint32_t rp_sum24(const void *buf, uint32_t len);
+
 typedef struct
 {
     rp_ops_t ops;
@@ -121,6 +141,7 @@ typedef struct
     uint32_t slot_waiters;      /* direct reads waiting for a slot, writes in progress:
                                  * no new prefetches meanwhile */
     uint32_t pf_max;  /* prefetch requests in flight at most */
+    uint8_t pf_off;   /* too many bad checksums: no more prefetches (reads go direct) */
     uint32_t rlim_ms; /* read limit, 0 = none */
     rp_stats_t st;
 } rp_t;

@@ -46,6 +46,39 @@ static uint32_t get32(const uint8_t *p)
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
+uint32_t rp_sum24(const void *buf, uint32_t len)
+{
+    const uint8_t *p = (const uint8_t *)buf;
+    uint32_t a = 0, b = 0, w, v, n = len >> 2;
+    /* Little-endian words (IOP, and every host the tests run on). */
+    for (; n >= 4; n -= 4, p += 16) {
+        uint32_t w4[4];
+        memcpy(w4, p, 16);
+        a += w4[0];
+        b += a;
+        a += w4[1];
+        b += a;
+        a += w4[2];
+        b += a;
+        a += w4[3];
+        b += a;
+    }
+    for (; n; n--, p += 4) {
+        memcpy(&w, p, 4);
+        a += w;
+        b += a;
+    }
+    if (len & 3) {
+        w = 0;
+        memcpy(&w, p, len & 3);
+        a += w;
+        b += a;
+    }
+    v = a ^ b;
+    v = (v ^ (v >> 24)) & 0xFFFFFFu;
+    return v ? v : 0xFFFFFFu;
+}
+
 static void bread_hdr(uint8_t *h, int32_t handle, uint32_t sector, uint32_t count)
 {
     memset(h, 0, 16);
@@ -95,18 +128,27 @@ void rp_init(rp_t *rp, const rp_ops_t *ops, void *ring, uint32_t ring_bytes, uin
 
 /* Lock held. The reply of fill f was collected: r data bytes (or an
  * error), rhl header bytes. The transport no longer owns the slot buffer. */
-static void fill_complete(rp_t *rp, rp_fill_t *f, int r, uint32_t rhl)
+static void fill_complete(rp_t *rp, rp_fill_t *f, int r, uint32_t rhl, int badsum)
 {
     uint32_t want = f->req.nsect * RA_SECTOR_SIZE;
     int rr = reply_result(f->res, rhl, r), ok = rr == (int)want;
     mark(rp, f, 0);
-    ra_fill_done(&rp->ra, &f->req, ok);
-    if (ok)
-        rp->st.pf_ok++;
-    else if (rr >= 0)
-        rp->st.pf_short++; /* end of file */
-    else
-        rp->st.pf_fail++;
+    if (ok && badsum) {
+        /* Wrong bytes in the slot: free it without the end-of-file stop,
+         * so the range is read directly (or prefetched again). */
+        ra_fill_abort(&rp->ra, &f->req);
+        rp->st.pf_badsum++;
+        if (rp->st.pf_badsum >= RP_BADSUM_MIN && rp->st.pf_badsum * RP_BADSUM_RATIO > rp->st.pf_sum)
+            rp->pf_off = 1;
+    } else {
+        ra_fill_done(&rp->ra, &f->req, ok);
+        if (ok)
+            rp->st.pf_ok++;
+        else if (rr >= 0)
+            rp->st.pf_short++; /* end of file */
+        else
+            rp->st.pf_fail++;
+    }
     f->used = 0;
     rp->nfill--;
     rp->fill_gen++;
@@ -140,6 +182,7 @@ static int issue_all(rp_t *rp, ra_req_t *req, int k)
             break;
         }
         bread_hdr(hdr, (int32_t)req[i].fid, req[i].lsn << 2, req[i].nsect << 2);
+        hdr[1] = RP_BREAD_WANT_SUM;
         if (rp->ops.send(rp->ops.ctx, f->id, hdr, sizeof(hdr)) != 0) {
             rp->ops.cancel(rp->ops.ctx, f->id);
             mark(rp, f, 0);
@@ -163,6 +206,8 @@ static int budget(const rp_t *rp)
     uint32_t b = rp->nfill < rp->pf_max ? rp->pf_max - rp->nfill : 0;
     if (rp->slot_waiters)
         return 0; /* a demand read waits for a transport slot: it goes first */
+    if (rp->pf_off)
+        return 0; /* read-ahead gave up on bad checksums */
     return b > ISSUE_MAX ? ISSUE_MAX : (int)b;
 }
 
@@ -416,8 +461,9 @@ void rp_invalidate_file(rp_t *rp, int32_t handle)
 void rp_worker_step(rp_t *rp, uint32_t wait_ms)
 {
     rp_fill_t *oldest = NULL;
-    uint32_t i, id, rhl = 0;
-    int r, kick = 0;
+    uint32_t i, id, rhl = 0, want, sum;
+    const uint8_t *buf;
+    int r, kick = 0, badsum = 0, checked = 0;
 
     rp->ops.lock(rp->ops.ctx);
     for (i = 0; i < rp->ra.nslots; i++) {
@@ -433,6 +479,8 @@ void rp_worker_step(rp_t *rp, uint32_t wait_ms)
         return;
     }
     id = oldest->id;
+    want = oldest->req.nsect * RA_SECTOR_SIZE;
+    buf = rp->ra.mem + (uint32_t)oldest->req.slot * rp->ra.slot_bytes;
     rp->ops.unlock(rp->ops.ctx);
 
     r = rp->ops.wait(rp->ops.ctx, id, wait_ms, &rhl);
@@ -441,11 +489,24 @@ void rp_worker_step(rp_t *rp, uint32_t wait_ms)
     /* A reply, an error, or RP_EGONE (the transport no longer knows the
      * id, so nothing writes its buffer): complete it either way, so this
      * step made progress and the next one waits on another fill. */
+    /* Check the fill before it becomes visible, outside the lock (about
+     * 2 ms per 64 KiB on the IOP): the transport released the buffer and
+     * the slot is still FILLING, so nothing else touches it. Only this
+     * thread completes fills, so oldest is still this request. */
+    if (r == (int)want && rhl >= 8) {
+        sum = (uint32_t)oldest->res[1] | ((uint32_t)oldest->res[2] << 8) | ((uint32_t)oldest->res[3] << 16);
+        if (sum != 0) {
+            checked = 1;
+            badsum = rp_sum24(buf, want) != sum;
+        }
+    }
     rp->ops.lock(rp->ops.ctx);
     if (r == RP_EGONE)
         rp->st.worker_gone++;
-    if (oldest->used && oldest->id == id)
-        fill_complete(rp, oldest, r, rhl);
+    if (oldest->used && oldest->id == id) {
+        rp->st.pf_sum += (uint32_t)checked;
+        fill_complete(rp, oldest, r, rhl, badsum);
+    }
     refill(rp);
     rp->ops.unlock(rp->ops.ctx);
 }

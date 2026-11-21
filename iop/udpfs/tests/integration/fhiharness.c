@@ -301,6 +301,8 @@ static void print_stats(const char *tag, double secs)
            s->pf_nobuf,
            RP.ra.st.evictions, RP.ra.st.stale_drop, RP.ra.st.aborts, s->errors, s->rlim_fail, s->writes,
            s->max_wait_ms);
+    printf("%s: checksum: %u fills checked, %u bad, read-ahead %s\n", tag, s->pf_sum, s->pf_badsum,
+           RP.pf_off ? "OFF" : "on");
     printf("%s: transport srtt_ms %.1f retx %u timeouts %u stalls %u resumes %u reissued %u sessions_lost %u "
            "payload %u\n",
            tag, c.srtt_us / 1000.0, c.retx, c.timeouts, c.stalls, c.resumes, c.reissued, c.sessions_lost, c.payload);

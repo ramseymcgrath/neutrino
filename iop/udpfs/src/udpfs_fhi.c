@@ -393,6 +393,16 @@ static void stats_hook(void *ctx, nstat_t *out)
     out->hit = g_rp.st.hits + g_rp.st.pending_hits;
     out->miss = g_rp.st.direct;
     out->pf = g_rp.st.pf_issued;
+    {
+        static uint32_t prev_bad;
+        static uint8_t prev_off;
+        if (g_rp.st.pf_badsum != prev_bad || g_rp.pf_off != prev_off) {
+            prev_bad = g_rp.st.pf_badsum;
+            prev_off = g_rp.pf_off;
+            printf("udpfs_fhi: RA checksum: %u bad of %u checked fills%s\n", (unsigned)g_rp.st.pf_badsum,
+                   (unsigned)g_rp.st.pf_sum, g_rp.pf_off ? " - read-ahead OFF for this session" : "");
+        }
+    }
     out->stallmax_ms = g_rp.st.max_wait_ms;
     g_rp.st.max_wait_ms = 0; /* per-line maximum; a racing reader may lose one sample */
     for (i = 0; i < g_rp.ra.nslots; i++)
