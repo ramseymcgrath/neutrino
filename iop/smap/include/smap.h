@@ -29,6 +29,14 @@ int SMAPGetMACAddress(uint8_t *buffer);
  */
 int smap_transmit(void *header, uint16_t headersize, const void *data, uint16_t datasize);
 
+/** RX health counters (diagnostics). Same layout as smap's own xfer.h. */
+#ifndef XFER_H
+struct smap_rx_stats {
+    uint32_t frames, bd_err, bd_overrun, rxdnv, e3_overrun, max_fcnt, back_seek, seek;
+};
+#endif
+const struct smap_rx_stats *smap_get_rx_stats(void);
+
 /* Import table — slot numbers match exports.tab */
 #define smap_IMPORTS_start DECLARE_IMPORT_TABLE(smap, 1, 0)
 #define smap_IMPORTS_end   END_IMPORT_TABLE
@@ -37,5 +45,6 @@ int smap_transmit(void *header, uint16_t headersize, const void *data, uint16_t 
 #define I_smap_transmit              DECLARE_IMPORT(5, smap_transmit)
 #define I_smap_register_rx_callback  DECLARE_IMPORT(6, smap_register_rx_callback)
 #define I_smap_fifo_read             DECLARE_IMPORT(7, smap_fifo_read)
+#define I_smap_get_rx_stats          DECLARE_IMPORT(8, smap_get_rx_stats)
 
 #endif

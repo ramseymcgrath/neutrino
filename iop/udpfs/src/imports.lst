@@ -6,6 +6,7 @@ mstack_IMPORTS_end
 
 smap_IMPORTS_start
 I_smap_fifo_read
+I_smap_get_rx_stats
 smap_IMPORTS_end
 
 thbase_IMPORTS_start

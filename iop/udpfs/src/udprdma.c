@@ -112,25 +112,45 @@ static void op_wake(void *ctx, uint32_t bits)
         SetEventFlag(s->req_ef, bits);
 }
 
+/* UDP payload bytes of the current frame that _ist already read from the
+ * FIFO (the v2 header pre-read). op_copy serves these from RAM, so the FIFO
+ * is only ever read forwards: no seek back into a frame (see smap xfer.c). */
+static uint8_t g_pre[W2_HELLO_LEN + 4];
+static uint32_t g_pre_len; /* valid bytes in g_pre, from UDP payload offset 0 */
+
 /* Payload placement from the smap RX FIFO (valid only inside _ist). */
 static void op_copy(void *ctx, void *rx, uint32_t off, void *dst, uint32_t len)
 {
-    uint16_t fo = (uint16_t)(ETH_UDP_PAYLOAD + off); /* 4-aligned for all v2 offsets */
-    uint32_t aligned = len & ~3u;
+    uint8_t *d = dst;
+    uint32_t aligned;
+    uint16_t fo;
     (void)ctx;
     (void)rx;
-    if (((uint32_t)dst & 3) == 0) {
+    if (off < g_pre_len) {
+        uint32_t n0 = g_pre_len - off;
+        if (n0 > len)
+            n0 = len;
+        memcpy(d, g_pre + off, n0);
+        d += n0;
+        off += n0;
+        len -= n0;
+    }
+    if (len == 0)
+        return;
+    fo = (uint16_t)(ETH_UDP_PAYLOAD + off); /* 4-aligned for all v2 offsets */
+    aligned = len & ~3u;
+    if (((uint32_t)d & 3) == 0) {
         /* DMA (>= 64 B) or PIO straight into the posted buffer. */
         if (aligned)
-            smap_fifo_read(fo, dst, aligned);
+            smap_fifo_read(fo, d, aligned);
         if (len & 3) {
             /* smap_fifo_read drops an odd last byte: read the padded word. */
             smap_fifo_read((uint16_t)(fo + aligned), g_rx_bounce, 4);
-            memcpy((uint8_t *)dst + aligned, g_rx_bounce, len & 3);
+            memcpy(d + aligned, g_rx_bounce, len & 3);
         }
     } else {
         smap_fifo_read(fo, g_rx_bounce, (len + 3) & ~3u);
-        memcpy(dst, g_rx_bounce, len);
+        memcpy(d, g_rx_bounce, len);
     }
 }
 
@@ -193,6 +213,8 @@ static int _ist(udp_socket_t *udp_socket, void *arg, const uint8_t *hdr, uint16_
         smap_fifo_read(ETH_UDP_PAYLOAD + 2, tmp, (avail - 2 + 3) & ~3u);
         memcpy(h + 2, tmp, avail - 2);
     }
+    memcpy(g_pre, h, avail);
+    g_pre_len = avail;
     src_ip = IP_ADDR(pkt->ip.addr_src.addr[0], pkt->ip.addr_src.addr[1], pkt->ip.addr_src.addr[2],
                      pkt->ip.addr_src.addr[3]);
     conn_rx(&s->c, NULL, h, avail, ulen, src_ip, ntohs(pkt->udp.port_src));
@@ -622,6 +644,17 @@ void udprdma_stats_tick(udprdma_socket_t *s)
         n = stats_format_event((char *)b + off, room - off, "reconn", cs.resumes, cs.sessions_lost);
         off += (uint32_t)n;
         s->prev_resumes = cs.resumes;
+    }
+    {
+        const struct smap_rx_stats *ss = smap_get_rx_stats();
+        static uint32_t prev_sum;
+        uint32_t sum = ss->bd_err + ss->rxdnv + ss->e3_overrun + ss->back_seek + ss->seek + ss->max_fcnt;
+        if (sum != prev_sum) {
+            prev_sum = sum;
+            printf("SMAP fr=%u err=%u ovr=%u dnv=%u e3ovr=%u fcnt=%u bseek=%u seek=%u\n",
+                   (unsigned)ss->frames, (unsigned)ss->bd_err, (unsigned)ss->bd_overrun, (unsigned)ss->rxdnv,
+                   (unsigned)ss->e3_overrun, (unsigned)ss->max_fcnt, (unsigned)ss->back_seek, (unsigned)ss->seek);
+        }
     }
     n = stats_format((char *)b + off, room - off, &ns);
     if (n <= 0)

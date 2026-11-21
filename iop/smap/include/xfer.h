@@ -34,6 +34,20 @@ int smap_register_rx_callback(int (*cb)(uint16_t len, const uint8_t *hdr, uint16
  */
 void smap_fifo_read(uint16_t offset, void *dst, uint32_t bytes);
 
+/** RX health counters (diagnostics; read-only for other modules). */
+struct smap_rx_stats {
+    uint32_t frames;     /* good frames handed to the RX callback */
+    uint32_t bd_err;     /* frames dropped for a BD error bit */
+    uint32_t bd_overrun; /* of those, SMAP_BD_RX_OVERRUN */
+    uint32_t rxdnv;      /* RXDNV interrupts (no free RX descriptor) */
+    uint32_t e3_overrun; /* EMAC3 RX overrun seen in INTR_STAT */
+    uint32_t max_fcnt;   /* highest RXFIFO_FRAME_CNT seen */
+    uint32_t back_seek;  /* backward RD_PTR seeks inside a frame */
+    uint32_t seek;       /* forward RD_PTR seeks inside a frame */
+};
+extern struct smap_rx_stats g_smap_rx_stats;
+const struct smap_rx_stats *smap_get_rx_stats(void);
+
 void xfer_init(void);
 int HandleRxIntr(struct SmapDriverData *SmapDrivPrivData);
 

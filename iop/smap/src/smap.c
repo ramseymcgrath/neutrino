@@ -423,6 +423,8 @@ static void IntrHandlerThread(struct SmapDriverData *SmapDrivPrivData)
                             3. RXDNV
                             4. TXDNV */
                     if (IntrReg & SMAP_INTR_EMAC3) {
+                        if (SMAP_EMAC3_GET32(SMAP_R_EMAC3_INTR_STAT) & SMAP_E3_INTR_OVERRUN)
+                            g_smap_rx_stats.e3_overrun++;
                         SMAP_REG16(SMAP_R_INTR_CLR) = SMAP_INTR_EMAC3;
                         SMAP_EMAC3_SET32(SMAP_R_EMAC3_INTR_STAT, SMAP_E3_INTR_TX_ERR_0 | SMAP_E3_INTR_SQE_ERR_0 | SMAP_E3_INTR_DEAD_0);
                     }
@@ -431,6 +433,7 @@ static void IntrHandlerThread(struct SmapDriverData *SmapDrivPrivData)
                         ResetCounterFlag = HandleRxIntr(SmapDrivPrivData);
                     }
                     if (IntrReg & SMAP_INTR_RXDNV) {
+                        g_smap_rx_stats.rxdnv++;
                         SMAP_REG16(SMAP_R_INTR_CLR) = SMAP_INTR_RXDNV;
                     }
                 }

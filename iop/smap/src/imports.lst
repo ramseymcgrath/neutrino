@@ -2,6 +2,7 @@ thbase_IMPORTS_start
 I_CreateThread
 I_StartThread
 I_DelayThread
+I_GetThreadId
 I_DeleteThread
 I_SetAlarm
 I_USec2SysClock

@@ -8,4 +8,5 @@ DECLARE_EXPORT_TABLE(smap, 1, 0)
     DECLARE_EXPORT(smap_transmit)
     DECLARE_EXPORT(smap_register_rx_callback)
     DECLARE_EXPORT(smap_fifo_read)
+    DECLARE_EXPORT(smap_get_rx_stats)
 END_EXPORT_TABLE

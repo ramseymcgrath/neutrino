@@ -1,5 +1,6 @@
 #include <dmacman.h>
 #include <dev9.h>
+#include <thbase.h>
 #include <thevent.h>
 #include <thsemap.h>
 #include <smapregs.h>
@@ -17,6 +18,25 @@ static u16 g_current_frame_ptr = 0;
 static uint8_t g_hdr_buf[64] __attribute__((aligned(4)));
 static uint16_t g_hdr_read_bytes = 0;
 static int (*g_rx_callback)(uint16_t len, const uint8_t *hdr, uint16_t hdr_len) = NULL;
+
+/* Frame-relative offset the hardware RX read pointer is at, or RD_UNKNOWN.
+ * Reads that continue where the last one ended do not touch RD_PTR: like
+ * ps2sdk and OPL, a frame is then read once, front to back. The adapter
+ * appears to derive free FIFO space from RD_PTR, so moving it backwards
+ * while the FIFO is full can let new frames overwrite unread ones. */
+#define RD_UNKNOWN 0xffff
+static u16 g_rd_off = RD_UNKNOWN;
+
+/* Thread that holds tx_sema for the frame being received (-1 = none): its
+ * own transmits (ARP replies from the RX callback) must not wait on it. */
+static int g_rx_tid = -1;
+
+struct smap_rx_stats g_smap_rx_stats;
+
+const struct smap_rx_stats *smap_get_rx_stats(void)
+{
+    return &g_smap_rx_stats;
+}
 
 
 static void Dev9PreDmaCbHandler(int bcr, int dir)
@@ -100,35 +120,29 @@ int smap_register_rx_callback(int (*cb)(uint16_t len, const uint8_t *hdr, uint16
 
 /*
  * Read bytes from the current RX frame (frame-relative offset).
- * Uses DMA for transfers >= 64 bytes, PIO otherwise.
- * Seeks to (g_current_frame_ptr + offset) before reading.
+ * Uses DMA (64-byte blocks, as ps2sdk and OPL do) for the bulk, PIO for the
+ * rest. Seeks only when the read does not continue the previous one.
  */
 void smap_fifo_read(uint16_t offset, void *dst, uint32_t bytes)
 {
     volatile u8 *smap_regbase = SmapDriverData.smap_regbase;
     u32 dma_bytes = 0;
-    u32 bcr;
     u8 *d = (u8 *)dst;
     u32 i;
 
-    SMAP_REG16(SMAP_R_RXFIFO_RD_PTR) = g_current_frame_ptr + offset;
+    if (offset != g_rd_off) {
+        if (g_rd_off != RD_UNKNOWN) {
+            if (offset < g_rd_off)
+                g_smap_rx_stats.back_seek++;
+            else
+                g_smap_rx_stats.seek++;
+        }
+        SMAP_REG16(SMAP_R_RXFIFO_RD_PTR) = g_current_frame_ptr + offset;
+    }
 
     if (bytes >= 64) {
-        /* DMA path. RX DMA uses only 128-byte slices (Sony's original block
-         * size; 64 for small tails). With 256-byte slices (1280-byte udpfs
-         * v2 payloads), some frames were consumed without their payload
-         * reaching RAM: the destination kept its old contents
-         * (read-ahead corruption, 2026-11-20). */
-        if (bytes >= 128) {
-            dma_bytes = bytes & ~127;
-            bcr = (dma_bytes >> 7) << 16 | 32; /* 128-byte = 32-word blocks */
-        } else {
-            dma_bytes = bytes & ~63;
-            bcr = (dma_bytes >> 6) << 16 | 16; /* 64-byte = 16-word blocks */
-        }
-
-        if (dma_bytes > 0 && dev9DmaTransfer(1, dst, bcr, DMAC_TO_MEM) < 0) {
-            /* DMA not done: PIO everything from the frame offset instead. */
+        dma_bytes = bytes & ~63;
+        if (dev9DmaTransfer(1, dst, (dma_bytes >> 6) << 16 | 16, DMAC_TO_MEM) < 0) {
             SMAP_REG16(SMAP_R_RXFIFO_RD_PTR) = g_current_frame_ptr + offset;
             dma_bytes = 0;
         }
@@ -137,8 +151,12 @@ void smap_fifo_read(uint16_t offset, void *dst, uint32_t bytes)
     /* PIO remaining bytes (u32 chunks, then u16 for trailing 2 bytes) */
     for (i = dma_bytes; i + 4 <= bytes; i += 4)
         *(u32 *)(d + i) = SMAP_REG32(SMAP_R_RXFIFO_DATA);
-    if (i + 2 <= bytes)
+    if (i + 2 <= bytes) {
         *(u16 *)(d + i) = SMAP_REG16(SMAP_R_RXFIFO_DATA);
+        g_rd_off = RD_UNKNOWN; /* a 16-bit read: do not assume the step */
+    } else {
+        g_rd_off = offset + i;
+    }
 }
 
 int HandleRxIntr(struct SmapDriverData *SmapDrivPrivData)
@@ -155,7 +173,12 @@ int HandleRxIntr(struct SmapDriverData *SmapDrivPrivData)
 
     /*  Non-Sony: Workaround for the hardware BUG whereby the Rx FIFO of the MAL becomes unresponsive or loses frames when under load.
         Check that there are frames to process, before accessing the BD registers. */
-    while (SMAP_REG8(SMAP_R_RXFIFO_FRAME_CNT) > 0) {
+    while (1) {
+        u8 fcnt = SMAP_REG8(SMAP_R_RXFIFO_FRAME_CNT);
+        if (fcnt == 0)
+            break;
+        if (fcnt > g_smap_rx_stats.max_fcnt)
+            g_smap_rx_stats.max_fcnt = fcnt;
         PktBdPtr = &rx_bd[SmapDrivPrivData->RxBDIndex % SMAP_BD_MAX_ENTRY];
         ctrl_stat = PktBdPtr->ctrl_stat;
         if (!(ctrl_stat & SMAP_BD_RX_EMPTY)) {
@@ -163,24 +186,44 @@ int HandleRxIntr(struct SmapDriverData *SmapDrivPrivData)
             LengthRounded = (length + 3) & ~3;
             pointer = PktBdPtr->pointer;
 
+            /* No transmit may touch the adapter while this frame is read
+             * (ps2sdk and OPL cannot overlap the two either). */
+            WaitSema(tx_sema);
+            g_rx_tid = GetThreadId();
+
             if (ctrl_stat & (SMAP_BD_RX_INRANGE | SMAP_BD_RX_OUTRANGE | SMAP_BD_RX_FRMTOOLONG | SMAP_BD_RX_BADFCS | SMAP_BD_RX_ALIGNERR | SMAP_BD_RX_SHORTEVNT | SMAP_BD_RX_RUNTFRM | SMAP_BD_RX_OVERRUN)) {
+                g_smap_rx_stats.bd_err++;
+                if (ctrl_stat & SMAP_BD_RX_OVERRUN)
+                    g_smap_rx_stats.bd_overrun++;
                 SMAP_REG16(SMAP_R_RXFIFO_RD_PTR) = pointer + LengthRounded;
             } else {
+                int r;
+                g_smap_rx_stats.frames++;
                 g_current_frame_ptr = pointer;
+                SMAP_REG16(SMAP_R_RXFIFO_RD_PTR) = pointer;
+                g_rd_off = 0;
                 if (g_hdr_read_bytes > 0) {
                     uint16_t hdr_len = (g_hdr_read_bytes < length) ? g_hdr_read_bytes : length;
                     smap_fifo_read(0, g_hdr_buf, hdr_len);
-                    if (g_rx_callback == NULL || g_rx_callback(length, g_hdr_buf, hdr_len) < 0)
-                        SMAP_REG16(SMAP_R_RXFIFO_RD_PTR) = pointer + LengthRounded;
+                    r = (g_rx_callback == NULL) ? -1 : g_rx_callback(length, g_hdr_buf, hdr_len);
                 } else {
-                    if (g_rx_callback == NULL || g_rx_callback(length, NULL, 0) < 0)
-                        SMAP_REG16(SMAP_R_RXFIFO_RD_PTR) = pointer + LengthRounded;
+                    r = (g_rx_callback == NULL) ? -1 : g_rx_callback(length, NULL, 0);
                 }
+                (void)r;
+                /* Leave the read pointer at the frame end before releasing
+                 * the frame, whether or not all of it was read. */
+                if (g_rd_off != LengthRounded)
+                    SMAP_REG16(SMAP_R_RXFIFO_RD_PTR) = pointer + LengthRounded;
             }
+            g_rd_off = RD_UNKNOWN;
 
             SMAP_REG8(SMAP_R_RXFIFO_FRAME_DEC) = 0;
             PktBdPtr->ctrl_stat = SMAP_BD_RX_EMPTY;
             SmapDrivPrivData->RxBDIndex++;
+            NumPacketsReceived++;
+
+            g_rx_tid = -1;
+            SignalSema(tx_sema);
         } else
             break;
     }
@@ -245,9 +288,15 @@ int smap_transmit(void *header, uint16_t headersize, const void *data, uint16_t 
     }
 
     while (1) {
-        WaitSema(tx_sema);
-        int r = HandleTxReqs(&SmapDriverData, header, headersize, data, datasize);
-        SignalSema(tx_sema);
+        int r;
+        if (g_rx_tid == GetThreadId()) {
+            /* Sent from the RX callback: this thread already holds tx_sema. */
+            r = HandleTxReqs(&SmapDriverData, header, headersize, data, datasize);
+        } else {
+            WaitSema(tx_sema);
+            r = HandleTxReqs(&SmapDriverData, header, headersize, data, datasize);
+            SignalSema(tx_sema);
+        }
         if (r >= 0)
             break;
 
