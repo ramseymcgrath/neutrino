@@ -30,6 +30,12 @@ typedef struct
     uint32_t ringsz_kb;   /* ringsz: read-ahead ring size */
     uint32_t mem_kb;      /* mem: IOP free KiB at module start */
     uint32_t pl;          /* pl: current max payload (bytes after the DATA header; M3) */
+    uint32_t sum;         /* sum: read-ahead fills whose checksum was checked */
+    uint32_t sumbad;      /* sumbad: of those, fills dropped for a wrong checksum */
+    uint32_t raoff;       /* raoff: 1 once read-ahead turned itself off (bad checksums) */
+    uint32_t rxovr;       /* rxovr: adapter RX overruns (BD overrun + EMAC3 overrun + no free descriptor) */
+    uint32_t rxerr;       /* rxerr: received frames dropped for an error bit */
+    uint32_t rxq;         /* rxq: most frames ever queued in the adapter's RX FIFO */
 } nstat_t;
 
 /*

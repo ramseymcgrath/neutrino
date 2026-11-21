@@ -7,7 +7,7 @@
 
 static const char EXPECT[] =
     "NSTAT up=5 rd=10 rdkb=640 hit=7 miss=3 pf=12 retx=4 sack=2 to=1 reconn=0 srtt=38 "
-    "stallmax=250 ring=512 ringsz=768 mem=812 pl=1408\n";
+    "stallmax=250 ring=512 ringsz=768 mem=812 pl=1408 sum=90 sumbad=2 raoff=1 rxovr=3 rxerr=4 rxq=19\n";
 
 static nstat_t known(void)
 {
@@ -16,6 +16,7 @@ static nstat_t known(void)
     s.up_s = 5; s.rd = 10; s.rd_kb = 640; s.hit = 7; s.miss = 3; s.pf = 12; s.retx = 4;
     s.sack = 2; s.to = 1; s.reconn = 0; s.srtt_ms = 38; s.stallmax_ms = 250;
     s.ring_kb = 512; s.ringsz_kb = 768; s.mem_kb = 812; s.pl = 1408;
+    s.sum = 90; s.sumbad = 2; s.raoff = 1; s.rxovr = 3; s.rxerr = 4; s.rxq = 19;
     return s;
 }
 
@@ -40,7 +41,7 @@ int main(void)
     CHECK(strstr(buf, "up=4294967295 ") != NULL);
     memset(&s, 0, sizeof s);
     n = stats_format(buf, sizeof buf, &s);
-    CHECK(n > 0 && strstr(buf, "up=0 rd=0 ") != NULL && strstr(buf, "mem=0 pl=0\n") != NULL);
+    CHECK(n > 0 && strstr(buf, "up=0 rd=0 ") != NULL && strstr(buf, "mem=0 pl=0 sum=0 ") != NULL && strstr(buf, " rxq=0\n") != NULL);
     s = known();
 
     /* every buffer size: either the full line (exactly when it fits) or

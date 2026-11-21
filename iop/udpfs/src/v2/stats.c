@@ -80,6 +80,12 @@ int stats_format(char *buf, uint32_t len, const nstat_t *s)
     put_kv(&w, "ringsz", s->ringsz_kb);
     put_kv(&w, "mem", s->mem_kb);
     put_kv(&w, "pl", s->pl);
+    put_kv(&w, "sum", s->sum);
+    put_kv(&w, "sumbad", s->sumbad);
+    put_kv(&w, "raoff", s->raoff);
+    put_kv(&w, "rxovr", s->rxovr);
+    put_kv(&w, "rxerr", s->rxerr);
+    put_kv(&w, "rxq", s->rxq);
     return finish(&w, buf, len);
 }
 

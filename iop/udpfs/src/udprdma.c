@@ -647,14 +647,9 @@ void udprdma_stats_tick(udprdma_socket_t *s)
     }
     {
         const struct smap_rx_stats *ss = smap_get_rx_stats();
-        static uint32_t prev_sum;
-        uint32_t sum = ss->bd_err + ss->rxdnv + ss->e3_overrun + ss->back_seek + ss->seek + ss->max_fcnt;
-        if (sum != prev_sum) {
-            prev_sum = sum;
-            printf("SMAP fr=%u err=%u ovr=%u dnv=%u e3ovr=%u fcnt=%u bseek=%u seek=%u\n",
-                   (unsigned)ss->frames, (unsigned)ss->bd_err, (unsigned)ss->bd_overrun, (unsigned)ss->rxdnv,
-                   (unsigned)ss->e3_overrun, (unsigned)ss->max_fcnt, (unsigned)ss->back_seek, (unsigned)ss->seek);
-        }
+        ns.rxovr = ss->bd_overrun + ss->e3_overrun + ss->rxdnv;
+        ns.rxerr = ss->bd_err;
+        ns.rxq = ss->max_fcnt;
     }
     n = stats_format((char *)b + off, room - off, &ns);
     if (n <= 0)

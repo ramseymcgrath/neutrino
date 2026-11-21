@@ -56,9 +56,6 @@ static rp_t g_rp;
 static uint32_t g_gen;
 static uint32_t g_mem_kb; /* IOP free KiB at module start (NSTAT mem) */
 static uint32_t g_ra_kib = FHI_RA_DEFAULT_KIB, g_rlim_s = 600, g_mtu = 0;
-static uint32_t g_ballast_kib, g_verify, g_vlog; /* DIAG */
-static uint8_t *g_vbuf; /* DIAG verify scratch, 64 KiB */
-static uint32_t g_vmis; /* DIAG: allocate and never use (memory-pressure test) */
 
 /* ---- rapath ops over udprdma ---- */
 
@@ -247,65 +244,6 @@ uint32_t fhi_size(int file_handle)
     return fhi.file[file_handle].size / 512;
 }
 
-/* DIAG verify=N: re-read every read directly from the server and compare;
- * log the first N reads and every mismatch. */
-static void verify_read(int32_t h, const void *buf, uint32_t sec, uint32_t cnt, int ret, int hit)
-{
-    uint32_t off, n = 0, j, bad = 0xFFFFFFFFu, boff = 0;
-    int r = 0;
-    if (g_vbuf == NULL || ret <= 0)
-        goto log;
-    for (off = 0; off < cnt && bad == 0xFFFFFFFFu; off += n) {
-        n = cnt - off > 128u ? 128u : cnt - off;
-        r = udpfs_core_bread(h, (uint64_t)(sec + off), g_vbuf, n, 512);
-        if (r != (int)n)
-            break;
-        for (j = 0; j < n * 512u; j++)
-            if (g_vbuf[j] != ((const uint8_t *)buf)[off * 512u + j]) {
-                bad = off * 512u + j;
-                boff = off;
-                break;
-            }
-    }
-log:
-    if (bad != 0xFFFFFFFFu) {
-        const uint8_t *b = (const uint8_t *)buf;
-        uint32_t chunk = boff * 512u, cl = (cnt - boff > 128u ? 128u : cnt - boff) * 512u, rel = bad - chunk, k, ndiff = 0, last = rel, src = 0;
-        int shift = 99999;
-        uint32_t lsn = (sec + bad / 512u) >> 2, si;
-        g_vmis++;
-        for (k = rel; k < cl; k++)
-            if (g_vbuf[k] != b[chunk + k]) {
-                ndiff++;
-                last = k;
-            }
-        /* where does the bad data come from: search the good chunk for 16 bad bytes */
-        if (rel + 16 <= cl)
-            for (k = 0; k + 16 <= cl && shift == 99999; k += 4) {
-                uint32_t q;
-                for (q = 0; q < 16 && g_vbuf[k + q] == b[bad + q]; q++)
-                    ;
-                if (q == 16)
-                    shift = (int)k - (int)rel;
-            }
-        for (si = 0; si < g_rp.ra.nslots; si++) {
-            const ra_slot_t *rs = &g_rp.ra.slot[si];
-            if (rs->fid == (uint32_t)h && lsn >= rs->lsn && lsn < rs->lsn + rs->nsect) {
-                src = (uint32_t)(g_rp.ra.mem + si * g_rp.ra.slot_bytes) + (lsn - rs->lsn) * 2048u + (bad & 2047u);
-                break;
-            }
-        }
-        printf("udpfs_fhi: VERIFY MISMATCH s=%u n=%u hit=%d byte=%u run=%u ndiff=%u shift=%d src=%x ringcopy=%d bad=%02x%02x%02x%02x%02x%02x%02x%02x good=%02x%02x%02x%02x%02x%02x%02x%02x (mis %u)\n",
-            (unsigned)sec, (unsigned)cnt, hit, (unsigned)bad, (unsigned)(last - rel + 1), (unsigned)ndiff, shift,
-            (unsigned)src, src ? (int)(*(const uint8_t *)src == b[bad]) : -1, b[bad], b[bad + 1], b[bad + 2], b[bad + 3],
-            b[bad + 4], b[bad + 5], b[bad + 6], b[bad + 7], g_vbuf[rel], g_vbuf[rel + 1], g_vbuf[rel + 2],
-            g_vbuf[rel + 3], g_vbuf[rel + 4], g_vbuf[rel + 5], g_vbuf[rel + 6], g_vbuf[rel + 7], (unsigned)g_vmis);
-    } else if (g_vlog < g_verify) {
-        printf("udpfs_fhi: rd s=%u n=%u ret=%d hit=%d vr=%d ok\n", (unsigned)sec, (unsigned)cnt, ret, hit, r);
-    }
-    g_vlog++;
-}
-
 /*
  * FHI interface: read sectors from file
  */
@@ -324,13 +262,7 @@ int fhi_read(int file_handle, void *buffer, unsigned int sector_start, unsigned 
     if (server_handle < 0 || !udpfs_core_handle_ok(server_handle))
         return 0;
 
-    {
-        uint32_t h0 = g_rp.st.hits + g_rp.st.pending_hits;
-        ret = rp_read(&g_rp, server_handle, sector_start, buffer, sector_count);
-        if (g_verify)
-            verify_read(server_handle, buffer, sector_start, sector_count, ret,
-                        g_rp.st.hits + g_rp.st.pending_hits != h0);
-    }
+    ret = rp_read(&g_rp, server_handle, sector_start, buffer, sector_count);
     if (ret < 0) {
         M_DEBUG("udpfs_fhi: read failed (%d)\n", ret);
         return 0;
@@ -393,6 +325,9 @@ static void stats_hook(void *ctx, nstat_t *out)
     out->hit = g_rp.st.hits + g_rp.st.pending_hits;
     out->miss = g_rp.st.direct;
     out->pf = g_rp.st.pf_issued;
+    out->sum = g_rp.st.pf_sum;
+    out->sumbad = g_rp.st.pf_badsum;
+    out->raoff = g_rp.pf_off;
     {
         static uint32_t prev_bad;
         static uint8_t prev_off;
@@ -475,10 +410,6 @@ int fhi_init(int argc, char *argv[])
             g_mtu = parse_u32(v);
         else if (arg_is(argv[i], "rlim=", &v))
             g_rlim_s = parse_u32(v);
-        else if (arg_is(argv[i], "verify=", &v))
-            g_verify = parse_u32(v);
-        else if (arg_is(argv[i], "ballast=", &v))
-            g_ballast_kib = parse_u32(v);
     }
     if (g_mtu > 0xFFFF)
         g_mtu = 0;
@@ -517,15 +448,6 @@ int fhi_init(int argc, char *argv[])
 
     if (g_ra_kib)
         ring = ring_alloc(&ring_bytes);
-    if (g_verify) {
-        g_vbuf = AllocSysMemory(ALLOC_FIRST, 64u * 1024u, NULL);
-        printf("udpfs_fhi: DIAG verify on (log %u reads), scratch %p\n", (unsigned)g_verify, g_vbuf);
-    }
-    if (g_ballast_kib) {
-        void *b = AllocSysMemory(ALLOC_FIRST, g_ballast_kib * 1024u, NULL);
-        printf("udpfs_fhi: DIAG ballast %u KiB at %p, IOP free now %u B (largest %u B)\n", (unsigned)g_ballast_kib, b,
-            (unsigned)QueryTotalFreeMemSize(), (unsigned)QueryMaxFreeMemSize());
-    }
     if (g_mem_kb == 0) /* ra=0: ring_alloc did not run */
         g_mem_kb = (uint32_t)QueryTotalFreeMemSize() / 1024u;
     ops.ctx = udpfs_core_socket();
