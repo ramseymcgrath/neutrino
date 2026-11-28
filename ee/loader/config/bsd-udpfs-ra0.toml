@@ -1,8 +1,3 @@
-# DEPLOY (ruling R28): the ministack ip= below is upstream's 192.168.1.10,
-# not this PS2's address. Before copying this file to the drive, copy the
-# ip= value from the drive's current bsd-udpfs.toml / bsd-udpfs-hdd.toml
-# into all four udpfs configs (bsd-udpfs, -hdd, -ra0, -hdd-ra0), then
-# check with: grep -H 'ip=' bsd-udpfs*.toml   (notes/acceptance.md, Step 0)
 # Name of loaded config, to show to user
 name = "UDPFS driver (read-ahead off)"
 
@@ -27,7 +22,7 @@ file = "smap.irx"
 env = ["LE", "EE"]
 [[module]]
 file = "ministack.irx"
-args = ["ip=192.168.1.10"]
+args = ["ip=dhcp"] # or a static address: ["ip=a.b.c.d"]
 env = ["LE", "EE"]
 [[module]]
 file = "udpfs_ioman.irx"
