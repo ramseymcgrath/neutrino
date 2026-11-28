@@ -8,6 +8,7 @@
 #include "ministack_eth.h"
 #include "ministack_ip.h"
 #include "udptty.h"
+#include "dhcp.h"
 
 IRX_ID(MODNAME, 0x1, 0x0);
 
@@ -39,9 +40,20 @@ static uint32_t parse_ip(const char *sIP)
     return IP_ADDR((uint8_t)part[0], (uint8_t)part[1], (uint8_t)part[2], (uint8_t)part[3]);
 }
 
+/*
+ * Arguments:
+ *   ip=a.b.c.d          static address
+ *   ip=dhcp             lease an address with DHCP (also the default when
+ *                       no ip= is given)
+ *   dhcp_prev=a.b.c.d   with DHCP: confirm this earlier lease first
+ *                       (INIT-REBOOT), so a reload keeps the same address
+ * If DHCP fails, ministack falls back to its built-in default address.
+ */
 int _start(int argc, char *argv[])
 {
     int i;
+    int use_dhcp = 1;
+    uint32_t prev_ip = 0;
 
     /* Register RX callback with the smap driver, pre-reading 44 bytes (ETH+IP+UDP + app hdr) */
     smap_register_rx_callback(handle_rx_eth, 44);
@@ -50,11 +62,26 @@ int _start(int argc, char *argv[])
     for (i=1; i<argc; i++) {
         M_DEBUG("argv[%d] = %s\n", i, argv[i]);
         if (!strncmp(argv[i], "ip=", 3)) {
-            uint32_t ip = parse_ip(&argv[i][3]);
-            if (ip != 0)
+            uint32_t ip;
+            if (!strcmp(&argv[i][3], "dhcp")) {
+                use_dhcp = 1;
+                continue;
+            }
+            ip = parse_ip(&argv[i][3]);
+            if (ip != 0) {
                 ms_ip_set_ip(ip);
+                use_dhcp = 0;
+            } else {
+                M_PRINTF("invalid %s\n", argv[i]);
+            }
+        } else if (!strncmp(argv[i], "dhcp_prev=", 10)) {
+            prev_ip = parse_ip(&argv[i][10]);
         }
     }
+
+    /* Before udptty_init: it builds its packet header with our address */
+    if (use_dhcp && dhcp_acquire(prev_ip, NULL) != 0)
+        M_PRINTF("dhcp failed, using the default address\n");
 
     udptty_init();
 

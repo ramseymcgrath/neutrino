@@ -110,6 +110,11 @@ int arp_resolve(uint32_t ip, uint8_t mac[6])
     return -1;
 }
 
+void arp_announce(void)
+{
+    arp_send_request(ms_ip_get_ip());
+}
+
 int handle_rx_arp(const uint8_t *hdr)
 {
     const arp_packet_t *req = (const arp_packet_t *)hdr;
@@ -119,7 +124,7 @@ int handle_rx_arp(const uint8_t *hdr)
     if (ntohl(req->arp.sender_ip) != 0)
         arp_add_entry(ntohl(req->arp.sender_ip), req->arp.sender_mac);
 
-    if (ntohs(req->arp.oper) == 1 && ntohl(req->arp.target_ip) == ms_ip_get_ip()) {
+    if (ntohs(req->arp.oper) == 1 && ms_ip_get_ip() != 0 && ntohl(req->arp.target_ip) == ms_ip_get_ip()) {
         reply.eth.addr_dst[0] = req->arp.sender_mac[0];
         reply.eth.addr_dst[1] = req->arp.sender_mac[1];
         reply.eth.addr_dst[2] = req->arp.sender_mac[2];

@@ -32,6 +32,15 @@ udp_socket_t *udp_bind(uint16_t port_src, udp_port_handler handler, void *handle
     return NULL;
 }
 
+void udp_unbind(udp_socket_t *socket)
+{
+    /* Port first: handle_rx_udp (smap RX thread) matches on it, then
+     * re-checks the handler it loads */
+    socket->port_src    = 0;
+    socket->handler     = NULL;
+    socket->handler_arg = NULL;
+}
+
 int udp_packet_send_ll(udp_socket_t *socket, udp_packet_t *pkt, uint16_t pktdatasize, const void *data, uint16_t datasize)
 {
     pkt->udp.port_src = htons(socket->port_src);
@@ -50,8 +59,12 @@ int handle_rx_udp(const uint8_t *hdr, uint16_t hdr_len)
     dport = ntohs(pkt->udp.port_dst);
 
     for (i=0; i<UDP_MAX_PORTS; i++) {
-        if (dport == udp_ports[i].port_src)
-            return udp_ports[i].handler(&udp_ports[i], udp_ports[i].handler_arg, hdr, hdr_len);
+        if (udp_ports[i].port_src != 0 && dport == udp_ports[i].port_src) {
+            udp_port_handler handler = udp_ports[i].handler;
+            if (handler == NULL)
+                return -1; /* unbound meanwhile */
+            return handler(&udp_ports[i], udp_ports[i].handler_arg, hdr, hdr_len);
+        }
     }
 
     //M_DEBUG("ministack: udp: dport 0x%X\n", dport);

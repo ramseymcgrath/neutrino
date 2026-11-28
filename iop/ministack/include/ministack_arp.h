@@ -30,5 +30,10 @@ int arp_lookup(uint32_t ip, uint8_t mac[6]);
 int arp_resolve(uint32_t ip, uint8_t mac[6]);
 int handle_rx_arp(const uint8_t *hdr);
 
+/**
+ * Send a gratuitous ARP request for our own address.
+ */
+void arp_announce(void);
+
 
 #endif
