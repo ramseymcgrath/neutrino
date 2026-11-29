@@ -55,13 +55,15 @@ static uint32_t parse_ip(const char *sIP)
  *   ip=dhcp             lease an address with DHCP
  *   dhcp_prev=a.b.c.d   with DHCP: confirm this earlier lease first
  *                       (INIT-REBOOT), so a reload keeps the same address
- * Without ip=, or if DHCP fails, ministack uses its built-in default address.
+ *   dhcp_fallback=a.b.c.d  with DHCP: address to use when no lease is had
+ * Without ip=, or if DHCP fails without dhcp_fallback=, ministack uses its
+ * built-in default address.
  */
 int _start(int argc, char *argv[])
 {
     int i;
     int use_dhcp = 0;
-    uint32_t prev_ip = 0;
+    uint32_t prev_ip = 0, fallback_ip = 0;
 
     /* Register RX callback with the smap driver, pre-reading 44 bytes (ETH+IP+UDP + app hdr) */
     smap_register_rx_callback(handle_rx_eth, 44);
@@ -85,6 +87,8 @@ int _start(int argc, char *argv[])
             }
         } else if (!strncmp(argv[i], "dhcp_prev=", 10)) {
             prev_ip = parse_ip(&argv[i][10]);
+        } else if (!strncmp(argv[i], "dhcp_fallback=", 14)) {
+            fallback_ip = parse_ip(&argv[i][14]);
         }
     }
 
@@ -97,6 +101,9 @@ int _start(int argc, char *argv[])
             g_netcfg.server  = lease.server_id;
             g_netcfg.lease_s = lease.lease_s;
             g_netcfg.flags   = MS_NETCFG_DHCP;
+        } else if (fallback_ip != 0) {
+            M_PRINTF("dhcp failed, using dhcp_fallback\n");
+            ms_ip_set_ip(fallback_ip);
         } else {
             M_PRINTF("dhcp failed, using the default address\n");
         }

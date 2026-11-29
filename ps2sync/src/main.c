@@ -9,7 +9,8 @@
  *
  * argv: -n       dry run (compare and fetch, write nothing)
  *       -y       sync without asking
- *       ip=a.b.c.d  PS2 address for ministack (default 192.168.3.5)
+ *       ip=a.b.c.d  static PS2 address for ministack (default: DHCP, and
+ *                   192.168.3.5 if no lease is had, so a sync still works)
  * Without -n/-y the pad picks: X = sync, O = dry run, TRIANGLE = exit.
  */
 #define NEWLIB_PORT_AWARE /* fileXio used directly, never mixed with newlib fds */
@@ -27,6 +28,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "../../common/include/ministack_netcfg.h"
 #include "manifest.h"
 #include "sync.h"
 #include "vfs_ps2.h"
@@ -242,7 +244,10 @@ int main(int argc, char *argv[])
 {
     static manifest_t m;
     static char dst_root[48], bak_root[48];
-    char ipargs[40] = "ip=192.168.3.5";
+    /* NUL-separated module arguments */
+    static const char dhcp_args[] = "ip=dhcp\0dhcp_fallback=192.168.3.5";
+    char ipargs[40];
+    int ipargs_len = sizeof(dhcp_args), use_dhcp = 1;
     int dry = 0, ask = 1, i, r;
     vfs_t fs;
     sync_cfg_t cfg;
@@ -256,8 +261,12 @@ int main(int argc, char *argv[])
             ask = 0;
         } else if (strncmp(argv[i], "ip=", 3) == 0 && strlen(argv[i]) < sizeof(ipargs)) {
             strcpy(ipargs, argv[i]);
+            ipargs_len = strlen(ipargs) + 1;
+            use_dhcp = 0;
         }
     }
+    if (use_dhcp)
+        memcpy(ipargs, dhcp_args, sizeof(dhcp_args));
 
     init_scr();
     scr_setCursor(0);
@@ -280,10 +289,21 @@ int main(int argc, char *argv[])
     LOAD(bdmfs_fatfs, NULL, 0);
     LOAD(ata_bd, NULL, 0);
     LOAD(smap, NULL, 0);
-    if (LOAD(ministack, ipargs, (int)strlen(ipargs) + 1) == 0)
+    if (use_dhcp)
+        logf_("Getting a PS2 address with DHCP (up to 15 s)...\n");
+    if (LOAD(ministack, ipargs, ipargs_len) == 0)
         tty_ready();
-    logf_("PS2 %s. Connecting to udpfs v2 server (up to 15 s)...\n", ipargs);
     LOAD(udpfs_ioman, NULL, 0);
+    {
+        ms_netcfg_t nc;
+        if (fileXioDevctl("udpfs:", UDPFS_DEVCTL_GET_NETCFG, NULL, 0, &nc, sizeof(nc)) == 0)
+            logf_("PS2 %u.%u.%u.%u (%s)\n", (unsigned)(nc.ip >> 24), (unsigned)(nc.ip >> 16) & 0xff,
+                  (unsigned)(nc.ip >> 8) & 0xff, (unsigned)nc.ip & 0xff,
+                  (nc.flags & MS_NETCFG_DHCP) ? "DHCP" : (use_dhcp ? "no lease, fallback" : "static"));
+        else
+            logf_("PS2 %s\n", ipargs);
+    }
+    logf_("Connecting to udpfs v2 server (up to 15 s)...\n");
 
     if (find_drive(dst_root, bak_root, sizeof(dst_root)) < 0) {
         g_exit_code = 2;
