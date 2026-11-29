@@ -4,7 +4,7 @@
  * Threads:
  *   - caller (_start): builds and sends every message, waits for replies.
  *   - smap RX thread: dhcp_rx reads and parses a reply, then queues it
- *     (g_q, tagged with the xid it matched). It never sends.
+ *     (dhcp_state_t.q, tagged with the xid it matched). It never sends.
  * The queue is guarded by disabling interrupts, which keeps the RX thread
  * (woken by the adapter interrupt) from running during a push or pop.
  *
@@ -21,83 +21,56 @@
 #include "ministack_arp.h"
 #include "ministack_ip.h"
 #include "ministack_udp.h"
+#include "ms_xfer.h"
 #include "smap.h"
 
-/* First two DHCP bytes ride in pkt.align, the rest is sent from tx + 4 and
- * read into rx + 4: smap moves data in 32-bit words, so both must be
- * 4-byte aligned, and it may touch up to 3 bytes past the length. */
+#define RXQ_LEN 4 /* replies waiting for the caller; more are dropped */
+
+/* Everything the exchange needs, allocated for it: no resident RAM.
+ * Message buffers as ms_xfer.h describes: tx + 2 and rx + 2 hold a message
+ * whose bytes from the third on are 4-byte aligned. */
 typedef struct
 {
     udp_packet_t pkt;
     uint8_t tx[2 + DHCP_MIN_MSG + 2];
     uint8_t rx[2 + DHCP_MAX_MSG + 4];
-} dhcp_bufs_t;
+    struct
+    {
+        dhcp_reply_t r;
+        uint32_t xid; /* transaction the reply was parsed for */
+    } q[RXQ_LEN];
+    unsigned int q_head, q_count;
+    udp_socket_t *sock;
+    volatile uint32_t xid;
+    uint8_t mac[6];
+} dhcp_state_t;
 
-#define ETH_IP_UDP_LEN 42 /* payload offset in the frame (IP header without options) */
-#define PRE_READ_LEN   44 /* bytes smap pre-reads: ETH_IP_UDP_LEN + pkt.align */
-
-#define RXQ_LEN 4 /* replies waiting for the caller; more are dropped */
-
-static dhcp_bufs_t *g_b;
-static udp_socket_t *g_sock;
-static uint8_t g_mac[6];
-static volatile uint32_t g_xid;
-static struct
-{
-    dhcp_reply_t r;
-    uint32_t xid; /* transaction the reply was parsed for */
-} g_q[RXQ_LEN];
-static unsigned int g_q_head, g_q_count;
-
-static uint32_t now_ms(void)
-{
-    iop_sys_clock_t clk;
-    u32 sec, usec;
-
-    GetSystemTime(&clk);
-    SysClock2USec(&clk, &sec, &usec);
-    return sec * 1000 + usec / 1000;
-}
+static dhcp_state_t *g_s; /* non-NULL while an exchange runs */
 
 static int dhcp_rx(udp_socket_t *socket, void *arg, const uint8_t *hdr, uint16_t hdr_len)
 {
-    const udp_packet_t *p = (const udp_packet_t *)hdr;
+    dhcp_state_t *s = g_s;
     dhcp_reply_t r;
-    uint32_t xid = g_xid; /* a reply parsed for an older xid is dropped at pop */
-    uint16_t iplen, ulen, n;
+    uint32_t xid;
+    uint16_t n;
     int st;
 
     (void)socket;
     (void)arg;
 
-    if (g_b == NULL || hdr_len < PRE_READ_LEN)
+    if (s == NULL)
         return -1;
-    if (p->ip.hlen != 0x45 || ntohs(p->udp.port_src) != DHCP_SERVER_PORT)
-        return -1;
-    /* The callback gets no frame length; bound the UDP length by the IP
-     * total length so a short frame with a large udp.len is not read past */
-    iplen = ntohs(p->ip.len);
-    ulen = ntohs(p->udp.len);
-    if (ulen < 8 + DHCP_OPTS_OFF || iplen < 20 + 8 || ulen > iplen - 20)
-        return -1;
-    n = ulen - 8;
-    if (n > DHCP_MAX_MSG)
-        n = DHCP_MAX_MSG;
-
-    /* The frame is read front to back only: take the first two bytes from
-     * the pre-read header and continue at offset 44. */
-    memcpy(&g_b->rx[2], &p->align, 2);
-    smap_fifo_read(PRE_READ_LEN, &g_b->rx[4], (n - 2 + 3) & ~3u);
-
-    if (dhcp_parse(&g_b->rx[2], n, xid, g_mac, &r) != 0)
+    xid = s->xid; /* a reply parsed for an older xid is dropped at pop */
+    n = ms_xfer_recv(hdr, hdr_len, DHCP_SERVER_PORT, DHCP_OPTS_OFF, DHCP_MAX_MSG, &s->rx[2]);
+    if (n == 0 || dhcp_parse(&s->rx[2], n, xid, s->mac, &r) != 0)
         return -1;
 
     CpuSuspendIntr(&st);
-    if (g_q_count < RXQ_LEN) {
-        unsigned int slot = (g_q_head + g_q_count) % RXQ_LEN;
-        g_q[slot].r = r;
-        g_q[slot].xid = xid;
-        g_q_count++;
+    if (s->q_count < RXQ_LEN) {
+        unsigned int slot = (s->q_head + s->q_count) % RXQ_LEN;
+        s->q[slot].r = r;
+        s->q[slot].xid = xid;
+        s->q_count++;
     }
     CpuResumeIntr(st);
     return 0;
@@ -106,15 +79,16 @@ static int dhcp_rx(udp_socket_t *socket, void *arg, const uint8_t *hdr, uint16_t
 /* Take the oldest queued reply for the current transaction. */
 static int dhcp_pop(dhcp_reply_t *out)
 {
+    dhcp_state_t *s = g_s;
     int st, ok = 0;
 
     CpuSuspendIntr(&st);
-    while (g_q_count > 0) {
-        unsigned int slot = g_q_head;
-        g_q_head = (g_q_head + 1) % RXQ_LEN;
-        g_q_count--;
-        if (g_q[slot].xid == g_xid) {
-            *out = g_q[slot].r;
+    while (s->q_count > 0) {
+        unsigned int slot = s->q_head;
+        s->q_head = (s->q_head + 1) % RXQ_LEN;
+        s->q_count--;
+        if (s->q[slot].xid == s->xid) {
+            *out = s->q[slot].r;
             ok = 1;
             break;
         }
@@ -125,18 +99,15 @@ static int dhcp_pop(dhcp_reply_t *out)
 
 static void dhcp_send(uint8_t type, uint32_t req_ip, uint32_t server_id, uint32_t t0)
 {
-    uint32_t secs = (now_ms() - t0) / 1000;
+    dhcp_state_t *s = g_s;
+    uint32_t secs = (ms_now_ms() - t0) / 1000;
     int n;
 
-    n = dhcp_build(&g_b->tx[2], sizeof(g_b->tx) - 2, type, g_xid,
-                   secs > 0xffff ? 0xffff : (uint16_t)secs, g_mac, req_ip, server_id);
-    if (n < 0)
-        return;
-
+    n = dhcp_build(&s->tx[2], sizeof(s->tx) - 2, type, s->xid,
+                   secs > 0xffff ? 0xffff : (uint16_t)secs, s->mac, req_ip, server_id);
     /* Our address is 0.0.0.0 here, which udp_packet_init puts in the source */
-    udp_packet_init(&g_b->pkt, 0xFFFFFFFF, DHCP_SERVER_PORT);
-    memcpy(&g_b->pkt.align, &g_b->tx[2], 2);
-    udp_packet_send_ll(g_sock, &g_b->pkt, 2, &g_b->tx[4], (uint16_t)(n - 2));
+    if (n > 0)
+        ms_xfer_send(s->sock, &s->pkt, 0xFFFFFFFF, DHCP_SERVER_PORT, &s->tx[2], (uint16_t)n);
 }
 
 /* Wait up to timeout_ms for a reply of type want (or a NAK when nak_ok).
@@ -145,7 +116,7 @@ static void dhcp_send(uint8_t type, uint32_t req_ip, uint32_t server_id, uint32_
 static int dhcp_wait(uint8_t want, int nak_ok, uint32_t server, uint32_t timeout_ms,
                      dhcp_reply_t *out)
 {
-    uint32_t start = now_ms();
+    uint32_t start = ms_now_ms();
 
     for (;;) {
         /* Checked before the timeout so a reply that arrived during the
@@ -157,7 +128,7 @@ static int dhcp_wait(uint8_t want, int nak_ok, uint32_t server, uint32_t timeout
                 return out->type;
             continue; /* e.g. a second OFFER while waiting for the ACK */
         }
-        if (now_ms() - start >= timeout_ms)
+        if (ms_now_ms() - start >= timeout_ms)
             return -1;
         DelayThread(10 * 1000);
     }
@@ -165,11 +136,12 @@ static int dhcp_wait(uint8_t want, int nak_ok, uint32_t server, uint32_t timeout
 
 static void new_xid(void)
 {
+    dhcp_state_t *s = g_s;
     int st;
 
     CpuSuspendIntr(&st);
-    g_xid = (g_xid * 1103515245u + 12345u) ^ now_ms();
-    g_q_count = 0;
+    s->xid = (s->xid * 1103515245u + 12345u) ^ ms_now_ms();
+    s->q_count = 0;
     CpuResumeIntr(st);
 }
 
@@ -181,7 +153,7 @@ static const uint16_t request_ms[]  = {1000, 2000, 4000};
 
 static int dhcp_run(uint32_t prev_ip, dhcp_reply_t *lease)
 {
-    uint32_t t0 = now_ms();
+    uint32_t t0 = ms_now_ms();
     dhcp_reply_t offer, r;
     unsigned int i, cycle;
 
@@ -237,67 +209,59 @@ static int dhcp_run(uint32_t prev_ip, dhcp_reply_t *lease)
     return -1;
 }
 
-static void print_ip(const char *label, uint32_t ip)
-{
-    M_PRINTF("dhcp: %s %u.%u.%u.%u\n", label,
-             (unsigned)(ip >> 24), (unsigned)(ip >> 16) & 0xff,
-             (unsigned)(ip >> 8) & 0xff, (unsigned)ip & 0xff);
-}
-
 int dhcp_acquire(uint32_t prev_ip, dhcp_reply_t *lease)
 {
     uint32_t old_ip = ms_ip_get_ip();
-    dhcp_bufs_t *b;
+    dhcp_state_t *s;
     dhcp_reply_t r;
     int ret;
 
-    b = AllocSysMemory(ALLOC_FIRST, sizeof(*b), NULL);
-    if (b == NULL) {
+    s = AllocSysMemory(ALLOC_FIRST, sizeof(*s), NULL);
+    if (s == NULL) {
         M_PRINTF("dhcp: out of memory\n");
         return -1;
     }
-    memset(b, 0, sizeof(*b));
+    memset(s, 0, sizeof(*s));
 
-    SMAPGetMACAddress(g_mac);
-    g_xid = ((uint32_t)g_mac[2] << 24) | ((uint32_t)g_mac[3] << 16) |
-            ((uint32_t)g_mac[4] << 8) | g_mac[5];
-    g_sock = udp_bind(DHCP_CLIENT_PORT, dhcp_rx, NULL);
-    if (g_sock == NULL) {
+    SMAPGetMACAddress(s->mac);
+    s->xid = ((uint32_t)s->mac[2] << 24) | ((uint32_t)s->mac[3] << 16) |
+             ((uint32_t)s->mac[4] << 8) | s->mac[5];
+    /* Set before the bind: dhcp_rx may run as soon as the port is bound */
+    g_s = s;
+    s->sock = udp_bind(DHCP_CLIENT_PORT, dhcp_rx, NULL);
+    ret = -1;
+    if (s->sock == NULL) {
         M_PRINTF("dhcp: no free UDP port slot\n");
-        FreeSysMemory(b);
+    } else {
+        ms_ip_set_ip(0);
+        ret = dhcp_run(prev_ip, &r);
+        if (ret == 0)
+            ms_ip_set_ip(r.yiaddr);
+
+        udp_unbind(s->sock);
+        /* dhcp_rx runs in the smap RX thread while it holds the adapter's TX
+         * lock. Sending anything waits for that lock, so once this returns no
+         * dhcp_rx is still running, and none can start with the port unbound.
+         * The frame is a gratuitous ARP for the leased address. On failure our
+         * address is still 0.0.0.0 here, so it claims nothing. */
+        arp_announce();
+    }
+    g_s = NULL;
+    FreeSysMemory(s);
+
+    if (ret != 0) {
+        ms_ip_set_ip(old_ip);
         return -1;
     }
-    g_q_count = 0;
-    g_b = b;
 
-    ms_ip_set_ip(0);
-    ret = dhcp_run(prev_ip, &r);
-    if (ret == 0)
-        ms_ip_set_ip(r.yiaddr);
-
-    udp_unbind(g_sock);
-    g_sock = NULL;
-    /* dhcp_rx runs in the smap RX thread while it holds the adapter's TX
-     * lock. Sending anything waits for that lock, so once this returns no
-     * dhcp_rx is still running, and none can start with the port unbound.
-     * The frame is a gratuitous ARP for the leased address. On failure our
-     * address is still 0.0.0.0 here, so it claims nothing. */
-    arp_announce();
-    g_b = NULL;
-    FreeSysMemory(b);
-
-    if (ret != 0)
-        ms_ip_set_ip(old_ip);
-
-    if (ret != 0)
-        return -1;
-
-    print_ip("address", r.yiaddr);
+    ms_print_ip("dhcp: ", "address", "", r.yiaddr);
     if (r.mask)
-        print_ip("netmask", r.mask);
+        ms_print_ip("dhcp: ", "netmask", "", r.mask);
     if (r.router)
-        print_ip("router ", r.router);
-    print_ip("server ", r.server_id);
+        ms_print_ip("dhcp: ", "router ", "", r.router);
+    if (r.dns)
+        ms_print_ip("dhcp: ", "dns    ", "", r.dns);
+    ms_print_ip("dhcp: ", "server ", "", r.server_id);
     M_PRINTF("dhcp: lease %u s (not renewed)\n", (unsigned)r.lease_s);
     if (r.lease_s != 0 && r.lease_s < DHCP_SHORT_LEASE_S)
         M_PRINTF("dhcp: WARNING: %u min lease is not renewed; for long sessions "

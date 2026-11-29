@@ -41,6 +41,7 @@ typedef struct
     uint32_t lease_s;   /* option 51, 0 if absent */
     uint32_t mask;      /* option 1, 0 if absent */
     uint32_t router;    /* first address of option 3, 0 if absent */
+    uint32_t dns;       /* first address of option 6, 0 if absent */
 } dhcp_reply_t;
 
 /**

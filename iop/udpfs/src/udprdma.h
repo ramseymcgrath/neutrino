@@ -68,9 +68,10 @@ uint16_t udprdma_get_payload(udprdma_socket_t *s);
 uint32_t udprdma_session_gen(udprdma_socket_t *s);
 
 /*
- * Post the reply buffers of a new request: data to buf (size bytes,
- * 4-byte aligned for DMA; an unaligned buffer is bounced), the reply's app
- * header to app_hdr. Allocates *request_id. Must precede udprdma_send_msg.
+ * Post the reply buffers of a new request: data to buf (size bytes, any
+ * alignment: DMA goes to its first word boundary, see v2/rxcopy.h), the
+ * reply's app header to app_hdr. Allocates *request_id. Must precede
+ * udprdma_send_msg.
  */
 int udprdma_post_recv(udprdma_socket_t *s, uint32_t *request_id, void *buf, uint32_t size,
                       void *app_hdr, uint32_t app_hdr_size);
@@ -90,7 +91,7 @@ int udprdma_post_recv_wait(udprdma_socket_t *s, uint32_t *request_id, void *buf,
 int udprdma_wait_bit(int ef, uint32_t bit, uint32_t timeout_ms);
 
 /*
- * Queue the request message: app_hdr (<= 60 bytes, multiple of 4; copied)
+ * Queue the request message: app_hdr (<= 32 bytes, multiple of 4; copied)
  * and data (not copied: keep it until udprdma_wait_recv returns). Does not
  * block. UDPRDMA_ERR_BUSY if UDPRDMA_F_MUTATING while another mutating
  * request is outstanding.

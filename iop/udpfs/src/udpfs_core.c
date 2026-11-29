@@ -12,6 +12,7 @@
 #include <string.h>
 #include <thbase.h>
 #include <thsemap.h>
+#include <mstack.h> /* ms_dns_resolve */
 #include <stdio.h>
 
 #include "udpfs_core.h"
@@ -72,6 +73,7 @@ static int _call(const void *hdr, uint32_t hdr_len, const void *data, uint32_t d
  * file position used for offset READ/WRITE). Handles opened elsewhere (the
  * EE loader, for FHI) are valid only while no session was lost.
  */
+#ifdef FEATURE_UDPFS_IOMAN
 #define MAX_TRACKED 16
 typedef struct
 {
@@ -102,7 +104,6 @@ static int _handle_ok(int32_t h)
     return udprdma_session_gen(g_socket) == 0;
 }
 
-#ifdef FEATURE_UDPFS_IOMAN
 static void _track_add(int32_t h, int64_t pos)
 {
     int i;
@@ -124,6 +125,13 @@ static void _track_del(int32_t h)
     if (t)
         t->used = 0;
 }
+#else
+/* BD and FHI open no handles themselves (nothing is tracked): every handle
+ * came from elsewhere, valid only while no session was lost. */
+static int _handle_ok(int32_t h)
+{
+    return h >= 0 && udprdma_session_gen(g_socket) == 0;
+}
 #endif
 
 /*
@@ -135,6 +143,7 @@ void udpfs_core_set_payload_hint(uint16_t hint)
 }
 
 static uint32_t g_server_ip;   /* server= module arg (0 = broadcast) */
+static char g_server_name[NA_MAX_HOST + 1]; /* server= a host name: looked up at init */
 static uint16_t g_server_port; /* 0 = default data port */
 static uint8_t g_key[NA_KEY_LEN], g_have_key; /* key= module arg */
 
@@ -148,10 +157,15 @@ void udpfs_core_parse_args(int argc, char *argv[])
              * earlier one, and a bad one means broadcast, as logged. */
             uint32_t ip = 0;
             uint16_t port = 0;
+            g_server_name[0] = 0;
             if (na_parse_server(v, &ip, &port) != 0) {
-                printf("UDPFS: bad %s, finding the server by broadcast\n", argv[i]);
                 ip = 0;
                 port = 0;
+                if (na_parse_host(v, g_server_name, &port) != 0) {
+                    printf("UDPFS: bad %s, finding the server by broadcast\n", argv[i]);
+                    g_server_name[0] = 0;
+                    port = 0;
+                }
             }
             g_server_ip = ip;
             g_server_port = port;
@@ -183,6 +197,22 @@ int udpfs_core_init(void)
         }
     }
 #endif
+    if (g_server_name[0] != 0) {
+        /* Looked up at every load, in-game too: the name is what is
+         * configured, so a changed address is picked up at the next boot */
+        uint32_t ip = 0;
+        int r;
+        printf("UDPFS: looking up %s\n", g_server_name);
+        while ((r = ms_dns_resolve(g_server_name, &ip)) != 0) {
+            if (CONNECT_TIMEOUT_MS != 0) {
+                printf("UDPFS: cannot look up %s (%d)\n", g_server_name, r);
+                return -1;
+            }
+            /* No limit here, as for the connect (I1): keep trying */
+            DelayThread(1000 * 1000);
+        }
+        g_server_ip = ip;
+    }
     g_socket = udprdma_create(UDPFS_PORT);
     if (g_socket == NULL) {
         M_DEBUG("UDPFS: failed to create socket\n");
@@ -205,6 +235,7 @@ int udpfs_core_init(void)
     return 0;
 }
 
+#if defined(FEATURE_UDPFS_BD) || defined(FEATURE_UDPFS_IOMAN) /* not used by FHI */
 void udpfs_core_exit(void)
 {
     if (g_socket != NULL) {
@@ -217,15 +248,18 @@ int udpfs_core_is_connected(void)
 {
     return udprdma_is_connected(g_socket);
 }
+#endif
 
 /*
  * File system operations (IOMAN only)
  */
 #ifdef FEATURE_UDPFS_IOMAN
 
+/* The request path (OPEN, GETSTAT, MKDIR/REMOVE/RMDIR) or the reply name
+ * (DREAD): one buffer, as every user holds _buf_lock from request to
+ * reply. */
 static uint8_t g_path_buf[UDPFS_MAX_PATH + 4] __attribute__((aligned(4)));
-static uint8_t g_name_buf[UDPFS_MAX_PATH + 4] __attribute__((aligned(4)));
-/* Guards g_path_buf / g_name_buf from request to reply: request data is
+/* Guards g_path_buf from request to reply: request data is
  * not copied by the transport (and a re-issue must be byte-identical), so
  * a concurrent GETSTAT must not overwrite a pending OPEN's path.
  * Note: it is held for the whole request, so across a network outage
@@ -471,7 +505,7 @@ int udpfs_core_dread(int32_t handle, iox_stat_t *stat, char *name, int name_max)
     req.handle = handle;
     /* v2: 48-byte fixed part in the app header, the name in the data. */
     _buf_lock();
-    ret = _call(&req, sizeof(req), NULL, 0, g_name_buf, sizeof(g_name_buf), &reply, sizeof(reply), 1, &gh);
+    ret = _call(&req, sizeof(req), NULL, 0, g_path_buf, sizeof(g_path_buf), &reply, sizeof(reply), 1, &gh);
     if (ret < 0 || gh < sizeof(reply) || reply.msg_type != UDPFS_MSG_DREAD_REPLY || reply.result <= 0) {
         _buf_unlock();
         if (ret < 0)
@@ -492,7 +526,7 @@ int udpfs_core_dread(int32_t handle, iox_stat_t *stat, char *name, int name_max)
     if (n > ret)
         n = ret;
     if (n > 0 && n < name_max) {
-        memcpy(name, g_name_buf, n);
+        memcpy(name, g_path_buf, n);
         name[n] = '\0';
     } else if (name_max > 0) {
         name[0] = '\0';
@@ -568,6 +602,7 @@ int udpfs_core_handle_ok(int32_t handle)
     return udprdma_is_connected(g_socket) && _handle_ok(handle);
 }
 
+#ifdef FEATURE_UDPFS_BD /* FHI reads through v2/rapath.c */
 /* BREAD in UDPFS_MAX_SECTOR_READ chunks, up to UDPRDMA_MAX_POSTED in flight
  * (non-mutating, R13 allows pipelining). Returns count or negative errno. */
 int udpfs_core_bread(int32_t handle, uint64_t sector, void *buffer, uint32_t count, uint32_t sector_size)
@@ -641,6 +676,8 @@ int udpfs_core_bread(int32_t handle, uint64_t sector, void *buffer, uint32_t cou
     return short_read ? (good ? (int)good : -EIO) : (int)count;
 }
 
+#endif /* FEATURE_UDPFS_BD */
+
 /* BWRITE in <= 64 KiB messages (WRITE_DONE replies). */
 int udpfs_core_bwrite(int32_t handle, uint64_t sector, const void *buffer, uint32_t count, uint32_t sector_size)
 {
@@ -675,6 +712,7 @@ int udpfs_core_bwrite(int32_t handle, uint64_t sector, const void *buffer, uint3
     return count;
 }
 
+#ifdef FEATURE_UDPFS_BD
 /* Capacity via GETSTAT with an empty path (512-byte sectors). */
 int udpfs_core_get_sector_count(int32_t handle)
 {
@@ -700,5 +738,6 @@ int udpfs_core_get_sector_count(int32_t handle)
     total = (uint64_t)reply.size | ((uint64_t)reply.hisize << 32);
     return (int)(uint32_t)(total >> 9);
 }
+#endif /* FEATURE_UDPFS_BD */
 
 #endif /* FEATURE_UDPFS_BD || FEATURE_UDPFS_FHI */

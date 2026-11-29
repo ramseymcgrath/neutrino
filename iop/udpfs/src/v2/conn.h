@@ -36,7 +36,12 @@
 #define CONN_TX_WIN      16 /* sender window, packets (power of 2) */
 #define CONN_ACKQ        32 /* queued immediate ACKs (one per arrival) */
 #define CONN_DONE_IDS    32 /* recently finished/canceled request ids (>= 2 x CONN_SLOTS) */
-#define CONN_MAX_HDR     60 /* app header bytes */
+/* Request app header bytes (conn_send). The wire allows 60 (15 words);
+ * every request sent is at most 20 (udpfs_packet.h), and UDPRDMA.md gives
+ * 32 (UDPRDMA_MAX_APP_HDR): each request slot keeps a copy for re-issue,
+ * so the bound is the documented 32, not 60. Reply headers are bounded by
+ * the caller's rhcap only. */
+#define CONN_MAX_HDR     32
 #define CONN_MAX_PROBE   1408
 #define CONN_NPROBE      3
 #define CONN_ACK_EVERY   8
@@ -265,7 +270,7 @@ uint32_t conn_poll(conn_t *c);
  * never 0, skipping ids in use) and posts the reply buffers: data lands in
  * rbuf (rcap bytes), the reply's app header in rhdr (rhcap bytes). It
  * returns the slot index (its wake bit is CONN_WAKE_SLOT(slot)) or an
- * error. conn_send then queues the request message: hdr (<= 60 bytes,
+ * error. conn_send then queues the request message: hdr (<= CONN_MAX_HDR bytes,
  * multiple of 4, copied) and data (NOT copied: it must stay valid until
  * conn_take returns a result). mutating != 0 marks it mutating (R13):
  * conn_send returns CONN_EBUSY while another mutating request is

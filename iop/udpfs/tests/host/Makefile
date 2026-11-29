@@ -5,7 +5,7 @@ SRC     := ../../src/v2
 CC      ?= cc
 CFLAGS  := -Wall -Wextra -Werror -std=c99 -O2 -g -I$(SRC)
 ASAN    := -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer
-TESTS   := test_wire test_rxmap test_rto test_ra test_conn test_rapath test_stats test_auth
+TESTS   := test_wire test_rxmap test_rto test_ra test_conn test_rapath test_stats test_auth test_rxcopy
 OUT     := build
 
 test_wire_SRCS  := test_wire.c $(SRC)/wire2.c
@@ -16,6 +16,7 @@ test_conn_SRCS  := test_conn.c $(SRC)/conn.c $(SRC)/wire2.c $(SRC)/rxmap.c $(SRC
 test_auth_SRCS  := test_auth.c $(SRC)/conn.c $(SRC)/wire2.c $(SRC)/rxmap.c $(SRC)/rto.c $(SRC)/hmac_sha256.c $(SRC)/netargs.c
 test_rapath_SRCS := test_rapath.c $(SRC)/rapath.c $(SRC)/ra.c
 test_stats_SRCS := test_stats.c $(SRC)/stats.c
+test_rxcopy_SRCS := test_rxcopy.c
 
 .PHONY: test plain asan clean
 test: plain asan

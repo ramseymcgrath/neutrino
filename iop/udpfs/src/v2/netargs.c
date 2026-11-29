@@ -52,6 +52,44 @@ int na_parse_server(const char *s, uint32_t *ip, uint16_t *port)
     return 0;
 }
 
+static int parse_port(const char *s, uint16_t *port)
+{
+    uint32_t p = 0;
+    int digits = 0;
+
+    for (; *s >= '0' && *s <= '9'; s++) {
+        p = p * 10 + (uint32_t)(*s - '0');
+        if (p > 65535 || ++digits > 5)
+            return -1;
+    }
+    if (*s != 0 || digits == 0 || p == 0)
+        return -1;
+    *port = (uint16_t)p;
+    return 0;
+}
+
+int na_parse_host(const char *s, char *host, uint16_t *port)
+{
+    int n = 0, letters = 0;
+
+    for (; *s && *s != ':'; s++, n++) {
+        char c = *s;
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))
+            letters = 1;
+        else if (!((c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.'))
+            return -1;
+        if (n >= NA_MAX_HOST)
+            return -1;
+        host[n] = c;
+    }
+    if (n == 0 || !letters)
+        return -1;
+    if (*s == ':' && parse_port(s + 1, port) != 0)
+        return -1;
+    host[n] = 0;
+    return 0;
+}
+
 static int hexval(char c)
 {
     if (c >= '0' && c <= '9')

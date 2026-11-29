@@ -10,6 +10,9 @@
 #define SLOT_FAILED 3
 #define SLOT_ZOMBIE 4 /* taken/canceled; request packets still unacked */
 
+/* txhdr holds a DATA header with the app header, or a signed HELLO. */
+typedef char txhdr_fits_hello[(W2_DATA_HDR_LEN + CONN_MAX_HDR + 8 >= W2_HELLO_LEN + W2_AUTH_LEN) ? 1 : -1];
+
 #define ID_MASK W2_MAX_REQUEST_ID
 #define WIN_MASK (CONN_TX_WIN - 1)
 
@@ -681,6 +684,23 @@ static void hello_build(conn_t *c, w2_hello_t *h, txd_t *t)
     t->sign = 1;
 }
 
+/* A HELLO (not ACK) for payload p and epoch, padded to 14 + P. */
+static void hello_out(conn_t *c, uint16_t p, uint8_t epoch, txd_t *t)
+{
+    w2_hello_t h;
+    h.ack = 0;
+    h.service_id = W2_SERVICE_ID;
+    h.version = W2_VERSION;
+    h.session_id = c->session_id;
+    h.max_payload = p;
+    h.flags = 0;
+    h.server_window = 0;
+    h.epoch = epoch;
+    h.pad_len = (uint32_t)p - 8; /* UDP payload = 14 + P */
+    hello_build(c, &h, t);
+    c->st.hellos_tx++;
+}
+
 /* Fill in the tag of the signed HELLO in txhdr. Network thread, lock not
  * held: txhdr, the key and auth_work belong to this thread. */
 static void hello_sign(conn_t *c)
@@ -765,7 +785,6 @@ static int next_tx(conn_t *c, uint32_t now, txd_t *t)
     /* 3. HELLO (probe or resume). */
     if ((c->state == CONN_S_PROBING && !c->settling) || (c->state == CONN_S_RESUMING && !c->holding)) {
         if (due(now, c->hello_next_us)) {
-            w2_hello_t h;
             uint16_t p;
             if (c->hello_peer_done == 0) {
                 if (c->state == CONN_S_PROBING && c->confirming) {
@@ -793,17 +812,7 @@ static int next_tx(conn_t *c, uint32_t now, txd_t *t)
             p = c->state != CONN_S_PROBING ? c->resume_p
                 : c->confirming            ? c->best_p
                                            : c->sent_p[(c->probes - 1) % 8];
-            h.ack = 0;
-            h.service_id = W2_SERVICE_ID;
-            h.version = W2_VERSION;
-            h.session_id = c->session_id;
-            h.max_payload = p;
-            h.flags = 0;
-            h.server_window = 0;
-            h.epoch = c->hello_epoch;
-            h.pad_len = (uint32_t)p - 8; /* UDP payload = 14 + P */
-            hello_build(c, &h, t);
-            c->st.hellos_tx++;
+            hello_out(c, p, c->hello_epoch, t);
             if (c->have_peer && c->hello_peer_done == 0) {
                 /* Unicast to the data socket first. The discovery copy (for a
                  * server restarted on another data port) only once the
@@ -825,21 +834,10 @@ static int next_tx(conn_t *c, uint32_t now, txd_t *t)
         return 0;
     /* 3b. M3 payload re-probe: one HELLO, unicast to the peer. */
     if (c->upprobing && !c->up_sent) {
-        w2_hello_t h;
         c->up_sent = 1;
-        h.ack = 0;
-        h.service_id = W2_SERVICE_ID;
-        h.version = W2_VERSION;
-        h.session_id = c->session_id;
-        h.max_payload = c->ceil_p;
-        h.flags = 0;
-        h.server_window = 0;
-        h.epoch = c->up_epoch;
-        h.pad_len = (uint32_t)c->ceil_p - 8; /* UDP payload = 14 + P */
-        hello_build(c, &h, t);
+        hello_out(c, c->ceil_p, c->up_epoch, t);
         t->ip = c->peer_ip;
         t->port = c->peer_port;
-        c->st.hellos_tx++;
         return 1;
     }
     /* 4. Retransmissions (SACK holes, RTO). */

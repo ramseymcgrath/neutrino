@@ -328,9 +328,9 @@ static int udpfs_devctl(iomanX_iop_file_t *f, const char *name, int cmd, void *a
 {
     if (cmd == UDPFS_DEVCTL_GET_NETCFG) {
         /* ministack's address and lease, so the EE can reuse the lease */
-        if (buf == NULL || buflen < sizeof(ms_netcfg_t))
+        if (buf == NULL || buflen < MS_NETCFG_V1_SIZE)
             return -EINVAL;
-        memcpy(buf, ms_get_netcfg(), sizeof(ms_netcfg_t));
+        memcpy(buf, ms_get_netcfg(), buflen < sizeof(ms_netcfg_t) ? buflen : sizeof(ms_netcfg_t));
         return 0;
     }
     return -EIO;

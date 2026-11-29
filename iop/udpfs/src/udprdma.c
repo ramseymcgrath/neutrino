@@ -31,6 +31,7 @@
 #include "main.h"
 #include "v2/conn.h"
 #include "v2/stats.h"
+#include "v2/rxcopy.h"
 
 #define NET_THREAD_PRIO  6
 #define NET_THREAD_STACK 0x1000
@@ -79,8 +80,9 @@ static struct udprdma_socket g_sock;
 static udprdma_stats_hook_t g_stats_hook;
 static void *g_stats_hook_ctx;
 static int g_intr_state;
-/* RX bounce for unaligned destinations / odd tails (smap RX thread only). */
-static uint8_t g_rx_bounce[CONN_MAX_PROBE + 4] __attribute__((aligned(4)));
+/* RX bounce for the last bytes of a copy (smap RX thread only); see
+ * v2/rxcopy.h: unaligned destinations need no packet-sized bounce. */
+static uint8_t g_rx_bounce[RXC_BOUNCE_LEN] __attribute__((aligned(4)));
 
 /* ---- conn_ops_t ---- */
 
@@ -127,8 +129,6 @@ static uint32_t g_pre_len; /* valid bytes in g_pre, from UDP payload offset 0 */
 static void op_copy(void *ctx, void *rx, uint32_t off, void *dst, uint32_t len)
 {
     uint8_t *d = dst;
-    uint32_t aligned;
-    uint16_t fo;
     (void)ctx;
     (void)rx;
     if (off < g_pre_len) {
@@ -142,21 +142,9 @@ static void op_copy(void *ctx, void *rx, uint32_t off, void *dst, uint32_t len)
     }
     if (len == 0)
         return;
-    fo = (uint16_t)(ETH_UDP_PAYLOAD + off); /* 4-aligned for all v2 offsets */
-    aligned = len & ~3u;
-    if (((uint32_t)d & 3) == 0) {
-        /* DMA (>= 64 B) or PIO straight into the posted buffer. */
-        if (aligned)
-            smap_fifo_read(fo, d, aligned);
-        if (len & 3) {
-            /* smap_fifo_read drops an odd last byte: read the padded word. */
-            smap_fifo_read((uint16_t)(fo + aligned), g_rx_bounce, 4);
-            memcpy(d + aligned, g_rx_bounce, len & 3);
-        }
-    } else {
-        smap_fifo_read(fo, g_rx_bounce, (len + 3) & ~3u);
-        memcpy(d, g_rx_bounce, len);
-    }
+    /* 4-aligned for all v2 offsets; DMA (>= 64 B) or PIO straight into the
+     * posted buffer, whatever its alignment. */
+    rxc_copy(smap_fifo_read, (uint16_t)(ETH_UDP_PAYLOAD + off), d, len, g_rx_bounce);
 }
 
 /* Network thread only. */

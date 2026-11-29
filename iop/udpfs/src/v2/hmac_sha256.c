@@ -19,18 +19,16 @@ static void compress(hs_work_t *s)
     uint32_t *w = s->w;
     int i;
 
-    for (i = 0; i < 16; i++)
-        w[i] = ((uint32_t)s->block[4 * i] << 24) | ((uint32_t)s->block[4 * i + 1] << 16) |
-               ((uint32_t)s->block[4 * i + 2] << 8) | s->block[4 * i + 3];
-    for (; i < 64; i++) {
-        uint32_t s0 = ROR(w[i - 15], 7) ^ ROR(w[i - 15], 18) ^ (w[i - 15] >> 3);
-        uint32_t s1 = ROR(w[i - 2], 17) ^ ROR(w[i - 2], 19) ^ (w[i - 2] >> 10);
-        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
-    }
     a = s->h[0], b = s->h[1], c = s->h[2], d = s->h[3];
     e = s->h[4], f = s->h[5], g = s->h[6], h = s->h[7];
     for (i = 0; i < 64; i++) {
-        t1 = h + (ROR(e, 6) ^ ROR(e, 11) ^ ROR(e, 25)) + ((e & f) ^ (~e & g)) + K[i] + w[i];
+        if (i >= 16) {
+            /* w[i] = w[i-16] + s0(w[i-15]) + w[i-7] + s1(w[i-2]), mod 16 */
+            uint32_t x = w[(i + 1) & 15], y = w[(i + 14) & 15];
+            w[i & 15] += (ROR(x, 7) ^ ROR(x, 18) ^ (x >> 3)) + w[(i + 9) & 15] +
+                         (ROR(y, 17) ^ ROR(y, 19) ^ (y >> 10));
+        }
+        t1 = h + (ROR(e, 6) ^ ROR(e, 11) ^ ROR(e, 25)) + ((e & f) ^ (~e & g)) + K[i] + w[i & 15];
         t2 = (ROR(a, 2) ^ ROR(a, 13) ^ ROR(a, 22)) + ((a & b) ^ (a & c) ^ (b & c));
         h = g, g = f, f = e, e = d + t1;
         d = c, c = b, b = a, a = t1 + t2;
@@ -47,16 +45,31 @@ static void sha_init(hs_work_t *s)
     s->total = 0;
 }
 
+/* One byte into the block, big-endian: four shifts replace a word's old
+ * contents entirely, so w needs no clearing between blocks. */
+static void put_byte(hs_work_t *s, uint8_t v)
+{
+    s->w[s->fill >> 2] = (s->w[s->fill >> 2] << 8) | v;
+    if (++s->fill == HS_BLOCK_LEN) {
+        compress(s);
+        s->fill = 0;
+    }
+}
+
 static void sha_update(hs_work_t *s, const uint8_t *p, uint32_t len)
 {
     s->total += len;
-    while (len--) {
-        s->block[s->fill++] = *p++;
-        if (s->fill == HS_BLOCK_LEN) {
-            compress(s);
-            s->fill = 0;
-        }
-    }
+    while (len--)
+        put_byte(s, *p++);
+}
+
+/* Key block XOR x (HMAC ipad/opad): key_len <= HS_BLOCK_LEN, zero-padded. */
+static void put_key(hs_work_t *s, const uint8_t *key, uint32_t key_len, uint8_t x)
+{
+    uint32_t i;
+    for (i = 0; i < HS_BLOCK_LEN; i++)
+        put_byte(s, (uint8_t)((i < key_len ? key[i] : 0) ^ x));
+    s->total += HS_BLOCK_LEN;
 }
 
 static void sha_final(hs_work_t *s, uint8_t out[HS_DIGEST_LEN])
@@ -64,34 +77,25 @@ static void sha_final(hs_work_t *s, uint8_t out[HS_DIGEST_LEN])
     uint32_t bits = s->total << 3, hi = s->total >> 29;
     int i;
 
-    s->block[s->fill++] = 0x80;
-    if (s->fill > 56) {
-        while (s->fill < HS_BLOCK_LEN)
-            s->block[s->fill++] = 0;
-        compress(s);
-        s->fill = 0;
-    }
-    while (s->fill < 56)
-        s->block[s->fill++] = 0;
-    for (i = 0; i < 4; i++) {
-        s->block[56 + i] = (uint8_t)(hi >> (24 - 8 * i));
-        s->block[60 + i] = (uint8_t)(bits >> (24 - 8 * i));
-    }
-    compress(s);
-    for (i = 0; i < 8; i++) {
-        out[4 * i] = (uint8_t)(s->h[i] >> 24);
-        out[4 * i + 1] = (uint8_t)(s->h[i] >> 16);
-        out[4 * i + 2] = (uint8_t)(s->h[i] >> 8);
-        out[4 * i + 3] = (uint8_t)s->h[i];
-    }
+    put_byte(s, 0x80);
+    while (s->fill != 56)
+        put_byte(s, 0);
+    for (i = 0; i < 4; i++)
+        put_byte(s, (uint8_t)(hi >> (24 - 8 * i)));
+    for (i = 0; i < 4; i++)
+        put_byte(s, (uint8_t)(bits >> (24 - 8 * i)));
+    for (i = 0; i < HS_DIGEST_LEN; i++)
+        out[i] = (uint8_t)(s->h[i >> 2] >> (24 - 8 * (i & 3)));
 }
 
+#ifndef _IOP /* host tests only: the IOP modules link no unused code */
 void hs_sha256(hs_work_t *w, const uint8_t *msg, uint32_t len, uint8_t out[HS_DIGEST_LEN])
 {
     sha_init(w);
     sha_update(w, msg, len);
     sha_final(w, out);
 }
+#endif
 
 int hs_hmac(hs_work_t *w, const uint8_t *key, uint32_t key_len, const uint8_t *msg, uint32_t len,
             uint8_t out[HS_DIGEST_LEN])
@@ -103,17 +107,15 @@ int hs_hmac(hs_work_t *w, const uint8_t *key, uint32_t key_len, const uint8_t *m
             out[i] = 0;
         return -1;
     }
-    for (i = 0; i < HS_BLOCK_LEN; i++)
-        w->pad[i] = (uint8_t)((i < key_len ? key[i] : 0) ^ 0x36);
-    sha_init(w);
-    sha_update(w, w->pad, HS_BLOCK_LEN);
-    sha_update(w, msg, len);
-    sha_final(w, w->inner);
-    for (i = 0; i < HS_BLOCK_LEN; i++)
-        w->pad[i] ^= 0x36 ^ 0x5c;
-    sha_init(w);
-    sha_update(w, w->pad, HS_BLOCK_LEN);
-    sha_update(w, w->inner, HS_DIGEST_LEN);
-    sha_final(w, out);
+    /* inner = H(key ^ ipad || msg), out = H(key ^ opad || inner). inner
+     * is kept in out: pass 2 reads all of it before its final writes out. */
+    for (i = 0; i < 2; i++) {
+        sha_init(w);
+        put_key(w, key, key_len, i ? 0x5c : 0x36);
+        sha_update(w, msg, len);
+        sha_final(w, out);
+        msg = out;
+        len = HS_DIGEST_LEN;
+    }
     return 0;
 }

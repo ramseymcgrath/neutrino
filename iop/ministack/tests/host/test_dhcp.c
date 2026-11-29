@@ -100,8 +100,8 @@ static void test_build_discover(void)
     CHECK(o && o[0] == 7 && o[1] == 1 && memcmp(&o[2], MAC, 6) == 0);
     CHECK(find_opt(m, n, 50) == NULL);
     CHECK(find_opt(m, n, 54) == NULL);
-    o = find_opt(m, n, 55);
-    CHECK(o && o[0] == 4);
+    o = find_opt(m, n, 55); /* mask, router, DNS, lease, server id */
+    CHECK(o && o[0] == 5 && o[1] == 1 && o[2] == 3 && o[3] == 6 && o[4] == 51 && o[5] == 54);
     o = find_opt(m, n, 12);
     CHECK(o && o[0] == 3 && memcmp(&o[1], "ps2", 3) == 0);
 }
@@ -151,9 +151,16 @@ static void test_parse_offer(void)
     wr32(&r.m[r.len + 4], 0xc0a80302);
     r.len += 8;
     r.m[r.len++] = 0; /* pad */
+    /* option 6 with two DNS servers: the first is taken */
+    r.m[r.len++] = 6;
+    r.m[r.len++] = 8;
+    wr32(&r.m[r.len], 0xc0a80305);
+    wr32(&r.m[r.len + 4], 0x01010101);
+    r.len += 8;
     reply_end(&r);
 
     CHECK_EQ(dhcp_parse(r.m, r.len, XID, MAC, &out), 0);
+    CHECK_EQ(out.dns, 0xc0a80305);
     CHECK_EQ(out.type, DHCPOFFER);
     CHECK_EQ(out.yiaddr, 0xc0a80332);
     CHECK_EQ(out.server_id, 0xc0a80301);

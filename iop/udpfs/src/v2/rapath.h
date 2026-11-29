@@ -98,9 +98,10 @@ typedef struct
     uint32_t pf_badsum;           /* of those, fills dropped for a wrong checksum */
 } rp_stats_t;
 
+/* In flight for ra slot i (rp_t.fill[i]); its range is that slot's
+ * fid/lsn/nsect, fixed while the slot is FILLING. */
 typedef struct
 {
-    ra_req_t req;
     uint32_t id, order;
     uint8_t used;
     uint8_t res[8] __attribute__((aligned(4))); /* RESULT_REPLY header */
@@ -170,7 +171,7 @@ void rp_invalidate_file(rp_t *rp, int32_t handle);
  * is in flight. Never returns without having blocked or completed a fill. */
 void rp_worker_step(rp_t *rp, uint32_t wait_ms);
 
-/* Prefetch fills in flight (tests). */
+/* Prefetch fills in flight (tests; not in IOP builds). */
 uint32_t rp_inflight(rp_t *rp);
 
 #endif

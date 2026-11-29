@@ -104,11 +104,25 @@ static int reply_result(const uint8_t *res, uint32_t rhl, int r)
     return r;
 }
 
+/* The request of fill f, from its ra slot (FILLING while f is in flight:
+ * only ra_fill_done/ra_fill_abort of this request change it). */
+static ra_req_t fill_req(const rp_t *rp, const rp_fill_t *f)
+{
+    ra_req_t q;
+    q.slot = (int)(f - rp->fill);
+    q.fid = rp->ra.slot[q.slot].fid;
+    q.lsn = rp->ra.slot[q.slot].lsn;
+    q.nsect = rp->ra.slot[q.slot].nsect;
+    return q;
+}
+
 static void mark(rp_t *rp, const rp_fill_t *f, int armed)
 {
-    if (rp->ops.fill_mark)
-        rp->ops.fill_mark(rp->ops.ctx, rp->ra.mem + (uint32_t)f->req.slot * rp->ra.slot_bytes,
-                          f->req.nsect * RA_SECTOR_SIZE, armed);
+    if (rp->ops.fill_mark) {
+        ra_req_t q = fill_req(rp, f);
+        rp->ops.fill_mark(rp->ops.ctx, rp->ra.mem + (uint32_t)q.slot * rp->ra.slot_bytes,
+                          q.nsect * RA_SECTOR_SIZE, armed);
+    }
 }
 
 void rp_init(rp_t *rp, const rp_ops_t *ops, void *ring, uint32_t ring_bytes, uint32_t slot_bytes,
@@ -130,18 +144,19 @@ void rp_init(rp_t *rp, const rp_ops_t *ops, void *ring, uint32_t ring_bytes, uin
  * error), rhl header bytes. The transport no longer owns the slot buffer. */
 static void fill_complete(rp_t *rp, rp_fill_t *f, int r, uint32_t rhl, int badsum)
 {
-    uint32_t want = f->req.nsect * RA_SECTOR_SIZE;
+    ra_req_t q = fill_req(rp, f);
+    uint32_t want = q.nsect * RA_SECTOR_SIZE;
     int rr = reply_result(f->res, rhl, r), ok = rr == (int)want;
     mark(rp, f, 0);
     if (ok && badsum) {
         /* Wrong bytes in the slot: free it without the end-of-file stop,
          * so the range is read directly (or prefetched again). */
-        ra_fill_abort(&rp->ra, &f->req);
+        ra_fill_abort(&rp->ra, &q);
         rp->st.pf_badsum++;
         if (rp->st.pf_badsum >= RP_BADSUM_MIN && rp->st.pf_badsum * RP_BADSUM_RATIO > rp->st.pf_sum)
             rp->pf_off = 1;
     } else {
-        ra_fill_done(&rp->ra, &f->req, ok);
+        ra_fill_done(&rp->ra, &q, ok);
         if (ok)
             rp->st.pf_ok++;
         else if (rr >= 0)
@@ -175,7 +190,6 @@ static int issue_all(rp_t *rp, ra_req_t *req, int k)
             rp->st.pf_clipped++;
             continue;
         }
-        f->req = req[i];
         mark(rp, f, 1);
         if (rp->ops.post(rp->ops.ctx, buf, len, f->res, sizeof(f->res), &f->id, 0) != 0) {
             mark(rp, f, 0);
@@ -479,8 +493,9 @@ void rp_worker_step(rp_t *rp, uint32_t wait_ms)
         return;
     }
     id = oldest->id;
-    want = oldest->req.nsect * RA_SECTOR_SIZE;
-    buf = rp->ra.mem + (uint32_t)oldest->req.slot * rp->ra.slot_bytes;
+    i = (uint32_t)(oldest - rp->fill); /* its ra slot */
+    want = rp->ra.slot[i].nsect * RA_SECTOR_SIZE;
+    buf = rp->ra.mem + i * rp->ra.slot_bytes;
     rp->ops.unlock(rp->ops.ctx);
 
     r = rp->ops.wait(rp->ops.ctx, id, wait_ms, &rhl);
@@ -511,6 +526,7 @@ void rp_worker_step(rp_t *rp, uint32_t wait_ms)
     rp->ops.unlock(rp->ops.ctx);
 }
 
+#ifndef _IOP /* tests only */
 uint32_t rp_inflight(rp_t *rp)
 {
     uint32_t n;
@@ -519,3 +535,4 @@ uint32_t rp_inflight(rp_t *rp)
     rp->ops.unlock(rp->ops.ctx);
     return n;
 }
+#endif

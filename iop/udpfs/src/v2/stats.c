@@ -16,10 +16,12 @@ static void put_c(wr_t *w, char c)
         w->p[w->n++] = c;
 }
 
-static void put_s(wr_t *w, const char *s)
+/* Returns the end of s (its NUL). */
+static const char *put_s(wr_t *w, const char *s)
 {
     while (*s)
         put_c(w, *s++);
+    return s;
 }
 
 static void put_u(wr_t *w, uint32_t v)
@@ -34,12 +36,14 @@ static void put_u(wr_t *w, uint32_t v)
         put_c(w, t[--i]);
 }
 
-static void put_kv(wr_t *w, const char *k, uint32_t v)
+/* " k=v"; returns the end of k (its NUL). */
+static const char *put_kv(wr_t *w, const char *k, uint32_t v)
 {
     put_c(w, ' ');
-    put_s(w, k);
+    k = put_s(w, k);
     put_c(w, '=');
     put_u(w, v);
+    return k;
 }
 
 /* Terminator + commit: a line that overflowed leaves an empty string. */
@@ -56,36 +60,27 @@ static int finish(wr_t *w, char *buf, uint32_t len)
     return (int)w->n;
 }
 
+/* The NSTAT keys in nstat_t field order, each NUL-terminated; an empty
+ * key ends the list. */
+static const char nstat_keys[] = "up\0rd\0rdkb\0hit\0miss\0pf\0retx\0sack\0to\0reconn\0srtt\0"
+                                 "stallmax\0ring\0ringsz\0mem\0pl\0sum\0sumbad\0raoff\0rxovr\0"
+                                 "rxerr\0rxq\0";
+
+/* stats_format reads nstat_t as an array of its uint32_t fields. */
+typedef char nstat_layout_check[(sizeof(nstat_t) == 22 * sizeof(uint32_t)) ? 1 : -1];
+
 int stats_format(char *buf, uint32_t len, const nstat_t *s)
 {
+    const uint32_t *v = (const uint32_t *)(const void *)s;
+    const char *k;
     wr_t w;
     w.p = buf;
     w.cap = len;
     w.n = 0;
     w.over = 0;
     put_s(&w, "NSTAT");
-    put_kv(&w, "up", s->up_s);
-    put_kv(&w, "rd", s->rd);
-    put_kv(&w, "rdkb", s->rd_kb);
-    put_kv(&w, "hit", s->hit);
-    put_kv(&w, "miss", s->miss);
-    put_kv(&w, "pf", s->pf);
-    put_kv(&w, "retx", s->retx);
-    put_kv(&w, "sack", s->sack);
-    put_kv(&w, "to", s->to);
-    put_kv(&w, "reconn", s->reconn);
-    put_kv(&w, "srtt", s->srtt_ms);
-    put_kv(&w, "stallmax", s->stallmax_ms);
-    put_kv(&w, "ring", s->ring_kb);
-    put_kv(&w, "ringsz", s->ringsz_kb);
-    put_kv(&w, "mem", s->mem_kb);
-    put_kv(&w, "pl", s->pl);
-    put_kv(&w, "sum", s->sum);
-    put_kv(&w, "sumbad", s->sumbad);
-    put_kv(&w, "raoff", s->raoff);
-    put_kv(&w, "rxovr", s->rxovr);
-    put_kv(&w, "rxerr", s->rxerr);
-    put_kv(&w, "rxq", s->rxq);
+    for (k = nstat_keys; *k; k++)
+        k = put_kv(&w, k, *v++);
     return finish(&w, buf, len);
 }
 

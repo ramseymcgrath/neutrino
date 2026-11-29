@@ -12,6 +12,8 @@
 
 #define NSTAT_MAX_LINE 512u /* server limit per line (incl. the terminator) */
 
+/* Only uint32_t fields, in the order of the line: stats_format walks them
+ * as an array, with the keys in stats.c (nstat_keys). */
 typedef struct
 {
     uint32_t up_s;        /* up: seconds since the session came up */

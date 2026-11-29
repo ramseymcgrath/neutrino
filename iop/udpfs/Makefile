@@ -23,4 +23,6 @@ else ifeq ($(UDPFS_FHI),1)
   IOP_BIN = udpfs_fhi.irx
 endif
 
+IOP_GC_SECTIONS = 1
+
 include ../Rules.make

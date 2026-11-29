@@ -11,7 +11,8 @@
  *       -y       sync without asking
  *       ip=a.b.c.d  static PS2 address for ministack (default: DHCP, and
  *                   192.168.3.5 if no lease is had, so a sync still works)
- *       server=a.b.c.d[:port]  udpfs server that broadcast cannot reach
+ *       server=a.b.c.d[:port]  udpfs server that broadcast cannot reach, or
+ *                   host.name[:port] (DNS server from the DHCP lease)
  *       key=<32 hex>           udpfs key for a server that requires one
  * Without server=/key= here, udpfs_server and udpfs_key are read from the
  * HDD's neutrino/nhddl.yaml, so a PS2 set up for a remote server syncs from
@@ -277,7 +278,7 @@ int main(int argc, char *argv[])
     /* NUL-separated module arguments */
     static const char dhcp_args[] = "ip=dhcp\0dhcp_fallback=192.168.3.5";
     char ipargs[40];
-    char server[24] = "", key[33] = "", fsargs[80];
+    char server[72] = "", key[33] = "", fsargs[128];
     int fsargs_len = 0, have_drive;
     int ipargs_len = sizeof(dhcp_args), use_dhcp = 1;
     int dry = 0, ask = 1, i, r;

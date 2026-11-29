@@ -649,6 +649,29 @@ static void test_keepalive(void)
         CHECK(w2_peek(sent[i].b, sent[i].len, &type, &seq) == W2_OK && type == W2_T_HELLO);
 }
 
+/* Request app headers: up to CONN_MAX_HDR (32) bytes go out byte-identical
+ * (8 words), anything longer is refused before it is queued. */
+static void test_req_hdr_limit(void)
+{
+    static uint8_t buf[64];
+    uint8_t rh[16], ah[CONN_MAX_HDR + 4];
+    uint32_t id, i;
+    w2_data_t d;
+    up();
+    for (i = 0; i < sizeof(ah); i++)
+        ah[i] = (uint8_t)(0x40 + i);
+    CHECK(conn_post(&C, buf, sizeof(buf), rh, sizeof(rh), &id) >= 0);
+    CHECK_EQ(conn_send(&C, id, ah, CONN_MAX_HDR + 4, NULL, 0, 0), CONN_EINVAL);
+    CHECK_EQ(conn_send(&C, id, ah, CONN_MAX_HDR, NULL, 0, 0), CONN_OK);
+    poll_at(2000);
+    CHECK_EQ(nsent, 1);
+    CHECK(w2_data_decode(sent[0].b, sent[0].len, &d) == W2_OK);
+    CHECK_EQ(d.hdr_words, CONN_MAX_HDR / 4);
+    CHECK_EQ(d.flags, W2_FLAG_FIRST | W2_FLAG_FIN);
+    CHECK_EQ(sent[0].len, W2_DATA_HDR_LEN + CONN_MAX_HDR);
+    CHECK(memcmp(sent[0].b + W2_DATA_HDR_LEN, ah, CONN_MAX_HDR) == 0);
+}
+
 int main(void)
 {
     RUN(test_keepalive);
@@ -663,5 +686,6 @@ int main(void)
     RUN(test_reprobe_up_answered);
     RUN(test_reprobe_up_unanswered_and_lost);
     RUN(test_no_reprobe_at_ceiling);
+    RUN(test_req_hdr_limit);
     return DONE("test_conn");
 }

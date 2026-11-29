@@ -209,7 +209,7 @@ static int prefetch(ra_t *ra, ra_stream_t *st, ra_req_t *out, int max_out)
         s = &ra->slot[i];
         s->fid = st->fid;
         s->lsn = p;
-        s->nsect = n;
+        s->nsect = (uint16_t)n; /* <= slot_sect */
         s->state = RA_SLOT_FILLING;
         s->stale = 0;
         s->stamp = tick(ra);

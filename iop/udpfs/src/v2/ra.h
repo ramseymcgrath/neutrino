@@ -87,8 +87,9 @@ typedef struct
 
 typedef struct
 {
-    uint32_t fid, lsn, nsect; /* cached range */
+    uint32_t fid, lsn;        /* cached range */
     uint32_t stamp;           /* LRU clock; 0 = consumed (evict first) */
+    uint16_t nsect;           /* <= slot_sect <= RA_MAX_SLOT_BYTES / 2048 = 512 */
     uint8_t state;            /* RA_SLOT_* */
     uint8_t stale;            /* filling slot was invalidated */
 } ra_slot_t;

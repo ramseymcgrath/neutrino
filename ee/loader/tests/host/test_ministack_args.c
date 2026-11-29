@@ -98,6 +98,24 @@ static void test_lease_route_passed_on(void)
     CHECK(ministack_args_set_ip(in, len, "255.255.255.255,mask=255.255.255.255,gw=255.255.255.255", out, sizeof(out)) > 0);
 }
 
+static void test_lease_dns_passed_on(void)
+{
+    char in[256], out[256];
+    const char *a[] = {"ip=dhcp", "dns=9.9.9.9", "foo=1", NULL};
+    const char *w[] = {"ip=192.168.3.50", "mask=255.255.255.0", "gw=192.168.3.1", "dns=192.168.3.1", "foo=1", NULL};
+    const char *w2[] = {"ip=192.168.3.50", "foo=1", NULL};
+    int len = mk(in, a);
+
+    CHECK(same(out, ministack_args_set_ip(in, len, "192.168.3.50,mask=255.255.255.0,gw=192.168.3.1,dns=192.168.3.1", out, sizeof(out)), w));
+    /* the config's dns= goes with the lease it was for: a lease without one
+     * leaves none (ministack's own dns= already reached the lease's value) */
+    CHECK(same(out, ministack_args_set_ip(in, len, "192.168.3.50", out, sizeof(out)), w2));
+    CHECK(ministack_args_set_ip(in, len, "255.255.255.255,mask=255.255.255.255,gw=255.255.255.255,dns=255.255.255.255", out, sizeof(out)) > 0);
+    CHECK_EQ(ministack_args_set_ip(in, len, "192.168.3.50,dns=", out, sizeof(out)), -1);
+    CHECK_EQ(ministack_args_set_ip(in, len, "192.168.3.50,dns=dns.example", out, sizeof(out)), -1);
+    CHECK_EQ(ministack_args_set_ip(in, len, "255.255.255.255,mask=255.255.255.255,gw=255.255.255.255,dns=255.255.255.255,", out, sizeof(out)), -1);
+}
+
 static void test_bad_spec(void)
 {
     char in[256], out[256];
@@ -144,6 +162,90 @@ static void test_modargs_set(void)
     CHECK_EQ(modargs_set("ra=768", 7, "k=", "v", small, 10), -1);
 }
 
+/* Mirrors ministack's _start: the full build is needed for DHCP */
+static void test_args_dhcp(void)
+{
+    char in[256];
+    const char *none[] = {"foo=1", NULL};
+    const char *dhcp[] = {"ip=dhcp", NULL};
+    const char *stat[] = {"ip=10.0.0.5", "mask=255.255.255.0", NULL};
+    const char *last_dhcp[] = {"ip=10.0.0.5", "ip=dhcp", NULL};
+    const char *last_stat[] = {"ip=dhcp", "dhcp_fallback=1.2.3.4", "ip=10.0.0.5", NULL};
+    const char *bad[] = {"ip=10.0.0", NULL};
+    const char *zero[] = {"ip=0.0.0.0", NULL};
+    const char *zero2[] = {"ip=00.0.0.0", NULL};
+    const char *odd[] = {"ip=0010.0.0.5", NULL}; /* ministack takes it; we err to DHCP */
+
+    CHECK_EQ(ministack_args_dhcp(NULL, 0), 0); /* default address */
+    CHECK_EQ(ministack_args_dhcp(in, mk(in, none)), 0);
+    CHECK_EQ(ministack_args_dhcp(in, mk(in, dhcp)), 1);
+    CHECK_EQ(ministack_args_dhcp(in, mk(in, stat)), 0);
+    CHECK_EQ(ministack_args_dhcp(in, mk(in, last_dhcp)), 1);
+    CHECK_EQ(ministack_args_dhcp(in, mk(in, last_stat)), 0);
+    CHECK_EQ(ministack_args_dhcp(in, mk(in, bad)), 1);
+    CHECK_EQ(ministack_args_dhcp(in, mk(in, zero)), 1);
+    CHECK_EQ(ministack_args_dhcp(in, mk(in, zero2)), 1);
+    CHECK_EQ(ministack_args_dhcp(in, mk(in, odd)), 1);
+}
+
+/* The loader's own rewrite gives the lite build what it needs */
+static void test_lease_handover_is_static(void)
+{
+    char in[256], out[256];
+    const char *a[] = {"ip=dhcp", "dhcp_fallback=10.0.0.9", NULL};
+    int n = ministack_args_set_ip(in, mk(in, a), "10.0.0.5,mask=255.255.255.0,gw=10.0.0.1,dns=10.0.0.1", out, sizeof(out));
+    CHECK(n > 0);
+    CHECK_EQ(ministack_args_dhcp(out, n), 0);
+}
+
+static void test_modargs_get(void)
+{
+    char in[256];
+    const char *a[] = {"ra=768", "server=a.example", "key=00", "server=b.example:6000", NULL};
+    int n = mk(in, a);
+
+    CHECK(modargs_get(NULL, 0, "server=") == NULL);
+    CHECK(!strcmp(modargs_get(in, n, "server="), "b.example:6000"));
+    CHECK(!strcmp(modargs_get(in, n, "ra="), "768"));
+    CHECK(modargs_get(in, n, "mtu=") == NULL);
+    CHECK(modargs_get(in, n, "serverx=") == NULL);
+}
+
+static void test_server_is_name(void)
+{
+    CHECK_EQ(udpfs_server_is_name("203.0.113.7"), 0);
+    CHECK_EQ(udpfs_server_is_name("203.0.113.7:62977"), 0);
+    CHECK_EQ(udpfs_server_is_name("192.168.1"), 0); /* udpfs: broadcast, no lookup */
+    CHECK_EQ(udpfs_server_is_name(""), 0);
+    CHECK_EQ(udpfs_server_is_name("ps2.example.com"), 1);
+    CHECK_EQ(udpfs_server_is_name("ps2.example.com:6000"), 1);
+    CHECK_EQ(udpfs_server_is_name("NAS"), 1);
+    CHECK_EQ(udpfs_server_is_name("10.0.0.5:abc"), 0); /* a bad port, not a name */
+}
+
+static void test_server_pin(void)
+{
+    char out[64];
+    const uint32_t ip = 0xCB007107u; /* 203.0.113.7 */
+
+    CHECK_EQ(udpfs_server_pin("ps2.example.com", "ps2.example.com", ip, out, sizeof(out)), 11);
+    CHECK(!strcmp(out, "203.0.113.7"));
+    /* value's own port is kept; case and the reference's port do not matter */
+    CHECK_EQ(udpfs_server_pin("PS2.Example.com:6000", "ps2.example.COM:7000", ip, out, sizeof(out)), 16);
+    CHECK(!strcmp(out, "203.0.113.7:6000"));
+    strcpy(out, "untouched");
+    CHECK_EQ(udpfs_server_pin("other.example.com", "ps2.example.com", ip, out, sizeof(out)), 0);
+    CHECK_EQ(udpfs_server_pin("ps2.example.co", "ps2.example.com", ip, out, sizeof(out)), 0);
+    CHECK_EQ(udpfs_server_pin("ps2.example.com", "ps2.example.co", ip, out, sizeof(out)), 0);
+    CHECK_EQ(udpfs_server_pin("10.0.0.1", "10.0.0.1", ip, out, sizeof(out)), 0);
+    CHECK_EQ(udpfs_server_pin("ps2.example.com", "ps2.example.com", 0, out, sizeof(out)), 0);
+    CHECK_EQ(udpfs_server_pin("ps2.example.com", "ps2.example.com", 0xFFFFFFFFu, out, sizeof(out)), 0);
+    CHECK(!strcmp(out, "untouched"));
+    /* "203.0.113.7:6000" + NUL = 17 */
+    CHECK_EQ(udpfs_server_pin("h.example:6000", "h.example", ip, out, 16), -1);
+    CHECK_EQ(udpfs_server_pin("h.example:6000", "h.example", ip, out, 17), 16);
+}
+
 int main(void)
 {
     RUN(test_replaces_dhcp);
@@ -153,7 +255,13 @@ int main(void)
     RUN(test_static_left_alone);
     RUN(test_bad_addr_and_overflow);
     RUN(test_lease_route_passed_on);
+    RUN(test_lease_dns_passed_on);
     RUN(test_bad_spec);
     RUN(test_modargs_set);
+    RUN(test_args_dhcp);
+    RUN(test_lease_handover_is_static);
+    RUN(test_modargs_get);
+    RUN(test_server_is_name);
+    RUN(test_server_pin);
     return DONE("test_ministack_args");
 }

@@ -12,6 +12,7 @@
 #define OPT_PAD        0
 #define OPT_MASK       1
 #define OPT_ROUTER     3
+#define OPT_DNS        6
 #define OPT_HOSTNAME   12
 #define OPT_REQ_IP     50
 #define OPT_LEASE      51
@@ -40,7 +41,7 @@ static uint32_t get32(const uint8_t *p)
 int dhcp_build(uint8_t *buf, size_t cap, uint8_t type, uint32_t xid, uint16_t secs,
                const uint8_t mac[6], uint32_t req_ip, uint32_t server_id)
 {
-    static const uint8_t params[] = {OPT_MASK, OPT_ROUTER, OPT_LEASE, OPT_SERVER_ID};
+    static const uint8_t params[] = {OPT_MASK, OPT_ROUTER, OPT_DNS, OPT_LEASE, OPT_SERVER_ID};
     static const char hostname[] = "ps2";
     uint8_t *o;
 
@@ -160,6 +161,10 @@ int dhcp_parse(const uint8_t *buf, size_t len, uint32_t xid, const uint8_t mac[6
             case OPT_ROUTER:
                 if (olen >= 4)
                     out->router = get32(v);
+                break;
+            case OPT_DNS:
+                if (olen >= 4)
+                    out->dns = get32(v);
                 break;
             default:
                 break;

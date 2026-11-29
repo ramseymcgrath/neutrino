@@ -139,7 +139,7 @@ void print_usage()
     printf("  -ip=<a.b.c.d>[,mask=<a.b.c.d>][,gw=<a.b.c.d>]\n");
     printf("                    Address for ministack when its config says ip=dhcp\n");
     printf("                    (a launcher passes on its own DHCP lease)\n");
-    printf("  -server=<a.b.c.d>[:port]\n");
+    printf("  -server=<a.b.c.d or host name>[:port]\n");
     printf("                    udpfs server that broadcast cannot reach (another subnet,\n");
     printf("                    the internet); replaces server= in the config\n");
     printf("  -key=<32 hex>     udpfs key for a server that requires one; replaces key=\n");
@@ -408,6 +408,39 @@ static void udpfs_set_arg(const char *prefix, const char *value)
 }
 
 /*
+ * After the LE modules started: if udpfs_ioman looked its server= name up,
+ * give the in-game udpfs modules the address instead (when they name the
+ * same host), so the in-game ministack needs no resolver and the lite build
+ * can be used (ministack_pick_ingame). The address holds for this boot, as
+ * the lease does.
+ */
+static void udpfs_pin_server(uint32_t ip)
+{
+    struct SModule *le = modlist_get_by_name(&drv.mod, "udpfs_ioman.irx");
+    const char *looked_up = le != NULL ? modargs_get(le->args, le->arg_len, "server=") : NULL;
+    char val[96], out[256]; // config.c allocates module args with 256 bytes
+    int i, n;
+
+    if (looked_up == NULL)
+        return;
+    for (i = 0; i < drv.mod.count; i++) {
+        struct SModule *m = &drv.mod.mod[i];
+        const char *v;
+        if (m->sFileName == NULL || strncmp(m->sFileName, "udpfs_", 6) != 0 || !(m->env & MOD_ENV_EE))
+            continue;
+        v = modargs_get(m->args, m->arg_len, "server=");
+        if (v == NULL || udpfs_server_pin(v, looked_up, ip, val, sizeof(val)) <= 0)
+            continue;
+        n = modargs_set(m->args, m->arg_len, "server=", val, out, sizeof(out));
+        if (n < 0)
+            continue;
+        memcpy(m->args, out, n); // m->args is non-NULL: it had a server=
+        m->arg_len = n;
+        printf("%s: server= pinned to %s (looked up in LE)\n", m->sFileName, val);
+    }
+}
+
+/*
  * After the LE modules started: give the in-game (EE) ministack load the
  * address the LE one ended up with, so it does not run DHCP again after the
  * IOP reboot. That is the lease when DHCP worked, else the fallback address:
@@ -418,12 +451,13 @@ static void udpfs_set_arg(const char *prefix, const char *value)
 static void ministack_keep_le_lease(void)
 {
     ms_netcfg_t nc;
-    char addr[64]; // "a.b.c.d,mask=a.b.c.d,gw=a.b.c.d"
+    char addr[96]; // "a.b.c.d,mask=a.b.c.d,gw=a.b.c.d,dns=a.b.c.d"
     int r, n;
 
     if (modlist_get_by_name(&drv.mod, "ministack.irx") == NULL ||
         modlist_get_by_name(&drv.mod, "udpfs_ioman.irx") == NULL)
         return;
+    memset(&nc, 0, sizeof(nc)); // an older udpfs_ioman fills only the first MS_NETCFG_V1_SIZE bytes
     r = fileXioDevctl("udpfs:", UDPFS_DEVCTL_GET_NETCFG, NULL, 0, &nc, sizeof(nc));
     if (r < 0) {
         printf("ministack: no lease info (%d), in-game load runs DHCP\n", r);
@@ -445,10 +479,61 @@ static void ministack_keep_le_lease(void)
                       (unsigned)(nc.mask >> 24), (unsigned)(nc.mask >> 16) & 0xff,
                       (unsigned)(nc.mask >> 8) & 0xff, (unsigned)nc.mask & 0xff);
     if (nc.router != 0)
-        snprintf(&addr[n], sizeof(addr) - n, ",gw=%u.%u.%u.%u",
-                 (unsigned)(nc.router >> 24), (unsigned)(nc.router >> 16) & 0xff,
-                 (unsigned)(nc.router >> 8) & 0xff, (unsigned)nc.router & 0xff);
+        n += snprintf(&addr[n], sizeof(addr) - n, ",gw=%u.%u.%u.%u",
+                      (unsigned)(nc.router >> 24), (unsigned)(nc.router >> 16) & 0xff,
+                      (unsigned)(nc.router >> 8) & 0xff, (unsigned)nc.router & 0xff);
+    // ... and the DNS server, for a udpfs server= given by name
+    if (nc.dns != 0)
+        snprintf(&addr[n], sizeof(addr) - n, ",dns=%u.%u.%u.%u",
+                 (unsigned)(nc.dns >> 24), (unsigned)(nc.dns >> 16) & 0xff,
+                 (unsigned)(nc.dns >> 8) & 0xff, (unsigned)nc.dns & 0xff);
     ministack_use_ip(addr); // no-op unless the config asks for ip=dhcp
+    if ((nc.flags & MS_NETCFG_DNS_LAST) && nc.dns_last != 0)
+        udpfs_pin_server(nc.dns_last);
+}
+
+/*
+ * ministack_lite.irx: the in-game build without DHCP and DNS (about 9 KiB
+ * less resident IOP RAM). Read before the IOP reboot, used in-game only
+ * when the EE ministack load needs neither (ministack_pick_ingame).
+ */
+static struct SModule mod_ms_lite = {.sFileName = (char *)"ministack_lite.irx"};
+
+/*
+ * Before the EE modules are installed: start the lite ministack in-game
+ * when its arguments are a static address (the LE lease handed over, a
+ * launcher's -ip=, or the config's own) and no in-game udpfs needs a host
+ * name looked up. Otherwise the full one, as before; the reason is logged.
+ */
+static void ministack_pick_ingame(void)
+{
+    struct SModule *m = modlist_get_by_name(&drv.mod, "ministack.irx");
+    const char *why = NULL;
+    int i;
+
+    if (m == NULL || !(m->env & MOD_ENV_EE))
+        return;
+    if (mod_ms_lite.pData == NULL)
+        why = "no ministack_lite.irx";
+    else if (ministack_args_dhcp(m->args, m->arg_len))
+        why = "DHCP";
+    for (i = 0; why == NULL && i < drv.mod.count; i++) {
+        struct SModule *u = &drv.mod.mod[i];
+        const char *v;
+        if (u->sFileName == NULL || strncmp(u->sFileName, "udpfs_", 6) != 0 || !(u->env & MOD_ENV_EE))
+            continue;
+        v = modargs_get(u->args, u->arg_len, "server=");
+        if (v != NULL && udpfs_server_is_name(v))
+            why = "DNS for udpfs server=";
+    }
+    if (why != NULL) {
+        printf("ministack: in-game load is the full ministack.irx (%s)\n", why);
+        return;
+    }
+    // Only the EE load is left (the LE one has started): swap its image
+    m->pData = mod_ms_lite.pData;
+    m->iSize = mod_ms_lite.iSize;
+    printf("ministack: in-game load is ministack_lite.irx\n");
 }
 
 /*
@@ -841,6 +926,12 @@ int main(int argc, char *argv[])
         printf("ERROR: failed to load drv.mod\n");
         return -1;
     }
+    {
+        // Optional: without it the game gets the full ministack
+        struct SModule *ms = modlist_get_by_name(&drv.mod, "ministack.irx");
+        if (ms != NULL && (ms->env & MOD_ENV_EE) && module_load(&mod_ms_lite) < 0)
+            printf("ministack: no lite build, the game gets the full one\n");
+    }
 
     /*
      * **********************************************************************
@@ -1172,6 +1263,7 @@ int main(int argc, char *argv[])
     /*
      * Build the IRX module table in EE memory
      */
+    ministack_pick_ingame();
     uint8_t *irxptr_end = build_irx_table(sDVDFile != NULL);
     if (irxptr_end == NULL)
         return -1;

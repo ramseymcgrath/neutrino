@@ -5,6 +5,7 @@ I_udp_packet_send_ll
 #ifdef FEATURE_UDPFS_IOMAN
 I_ms_get_netcfg
 #endif
+I_ms_dns_resolve
 mstack_IMPORTS_end
 
 smap_IMPORTS_start
@@ -37,19 +38,17 @@ I_printf
 stdio_IMPORTS_end
 
 sysclib_IMPORTS_start
-I_strncmp
+#ifdef FEATURE_UDPFS_IOMAN
 I_strncpy
 I_strlen
+#endif
 I_memset
 I_memcpy
 sysclib_IMPORTS_end
 
 #ifdef FEATURE_UDPFS_IOMAN
 ioman_IMPORTS_start
-I_open
-I_close
 I_AddDrv
-I_DelDrv
 ioman_IMPORTS_end
 #endif
 
@@ -60,9 +59,11 @@ I_bdm_disconnect_bd
 bdm_IMPORTS_end
 #endif
 
+#ifdef FEATURE_UDPFS_FHI
 loadcore_IMPORTS_start
 I_RegisterLibraryEntries
 loadcore_IMPORTS_end
+#endif
 
 thevent_IMPORTS_start
 I_CreateEventFlag
@@ -70,7 +71,9 @@ I_WaitEventFlag
 I_SetEventFlag
 I_iSetEventFlag
 I_ClearEventFlag
+#ifdef FEATURE_UDPFS_FHI
 I_DeleteEventFlag
+#endif
 thevent_IMPORTS_end
 
 #ifdef FEATURE_UDPFS_FHI
@@ -85,5 +88,7 @@ thsemap_IMPORTS_start
 I_CreateSema
 I_SignalSema
 I_WaitSema
+#ifdef FEATURE_UDPFS_FHI
 I_DeleteSema
+#endif
 thsemap_IMPORTS_end

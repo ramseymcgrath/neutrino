@@ -55,6 +55,24 @@ static void test_hmac_vectors(void)
     hex(out, 32, h);
     CHECK(!strcmp(h, "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"));
     CHECK_EQ(hs_hmac(&W, key, 65, (const uint8_t *)"x", 1, out), -1);
+    /* RFC 4231 test case 3 */
+    {
+        uint8_t data[200];
+        uint32_t i;
+        memset(key, 0xaa, 20);
+        memset(data, 0xdd, 50);
+        CHECK_EQ(hs_hmac(&W, key, 20, data, 50, out), 0);
+        hex(out, 32, h);
+        CHECK(!strcmp(h, "773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe"));
+        /* a full-block (64-byte) key and a multi-block message (Python hmac) */
+        for (i = 0; i < 64; i++)
+            key[i] = (uint8_t)i;
+        for (i = 0; i < 200; i++)
+            data[i] = (uint8_t)(i * 7);
+        CHECK_EQ(hs_hmac(&W, key, 64, data, 200, out), 0);
+        hex(out, 32, h);
+        CHECK(!strcmp(h, "885f162b3d94ef9efb7fed5686665c3feb8d32759fafe10f512aba2482e53adf"));
+    }
 }
 
 static void test_parse_server(void)
@@ -85,6 +103,40 @@ static void test_parse_server(void)
     CHECK_EQ(na_parse_server("255.255.255.255", &ip, &port), -1);
     CHECK_EQ(na_parse_server("0010.1.2.3", &ip, &port), -1);
     CHECK_EQ(ip, 7); /* failures leave the outputs alone */
+    CHECK_EQ(port, 9);
+}
+
+static void test_parse_host(void)
+{
+    char host[NA_MAX_HOST + 1];
+    char long_name[NA_MAX_HOST + 2];
+    uint16_t port = 62977;
+
+    CHECK_EQ(na_parse_host("ps2.example.com", host, &port), 0);
+    CHECK(!strcmp(host, "ps2.example.com"));
+    CHECK_EQ(port, 62977); /* untouched */
+    CHECK_EQ(na_parse_host("Home-Server_1.lan:4000", host, &port), 0);
+    CHECK(!strcmp(host, "Home-Server_1.lan"));
+    CHECK_EQ(port, 4000);
+
+    memset(long_name, 'a', NA_MAX_HOST);
+    long_name[NA_MAX_HOST] = 0;
+    CHECK_EQ(na_parse_host(long_name, host, &port), 0);
+    CHECK_EQ(strlen(host), NA_MAX_HOST);
+    long_name[NA_MAX_HOST] = 'a';
+    long_name[NA_MAX_HOST + 1] = 0;
+    CHECK_EQ(na_parse_host(long_name, host, &port), -1);
+
+    port = 9;
+    CHECK_EQ(na_parse_host("", host, &port), -1);
+    CHECK_EQ(na_parse_host(":80", host, &port), -1);
+    CHECK_EQ(na_parse_host("10.1.2", host, &port), -1); /* no letter: a bad address */
+    CHECK_EQ(na_parse_host("10.1.2.3", host, &port), -1);
+    CHECK_EQ(na_parse_host("ps2 box", host, &port), -1);
+    CHECK_EQ(na_parse_host("ps2.example.com:", host, &port), -1);
+    CHECK_EQ(na_parse_host("ps2.example.com:0", host, &port), -1);
+    CHECK_EQ(na_parse_host("ps2.example.com:65536", host, &port), -1);
+    CHECK_EQ(na_parse_host("ps2.example.com:1:2", host, &port), -1);
     CHECK_EQ(port, 9);
 }
 
@@ -235,6 +287,7 @@ int main(void)
     RUN(test_sha256_vectors);
     RUN(test_hmac_vectors);
     RUN(test_parse_server);
+    RUN(test_parse_host);
     RUN(test_parse_key);
     RUN(test_unsigned_hello_unchanged);
     RUN(test_signed_hello);
