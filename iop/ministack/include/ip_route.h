@@ -19,4 +19,19 @@ static inline uint32_t ip_next_hop(uint32_t dst, uint32_t ip, uint32_t mask, uin
     return gw;
 }
 
+
+/**
+ * Whether mask and gw make a usable route for our address ip: the mask is
+ * contiguous and not all ones, and the router is another host on our own
+ * subnet (it has to be reachable by ARP).
+ */
+static inline int ip_route_ok(uint32_t ip, uint32_t mask, uint32_t gw)
+{
+    uint32_t inv = ~mask;
+
+    if (mask == 0 || inv == 0 || (inv & (inv + 1)) != 0)
+        return 0;
+    return gw != 0 && gw != ip && ((gw ^ ip) & mask) == 0;
+}
+
 #endif

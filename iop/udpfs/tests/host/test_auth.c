@@ -144,17 +144,27 @@ static void f_copy(void *ctx, void *rx, uint32_t off, void *dst, uint32_t len)
     (void)ctx;
     memcpy(dst, (const uint8_t *)rx + off, len);
 }
+/* The lock is "interrupts off" on the IOP: the HMAC must not run under it.
+ * The scratch area's h[0] changes whenever a hash runs; f_unlock compares. */
+static conn_t C;
+static uint32_t lock_h0;
+static int hmac_locked;
 static void f_lock(void *ctx)
 {
     (void)ctx;
+    lock_h0 = C.auth_work.h[0];
 }
-static const conn_ops_t OPS = {NULL, f_send, f_now, f_wake, f_copy, f_lock, f_lock};
+static void f_unlock(void *ctx)
+{
+    (void)ctx;
+    if (C.auth_work.h[0] != lock_h0)
+        hmac_locked++;
+}
+static const conn_ops_t OPS = {NULL, f_send, f_now, f_wake, f_copy, f_lock, f_unlock};
 
 static const uint8_t KEY[16] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
 static const uint8_t MAC[6] = {0x00, 0x15, 0xc1, 0x12, 0x34, 0x56};
 #define SRV_IP 0xCB007107u
-
-static conn_t C;
 
 static int all_zero(const uint8_t *b, uint32_t n)
 {
@@ -217,6 +227,7 @@ static void test_signed_hello(void)
     conn_poll(&C);
     CHECK_EQ(npkt, 2);
     CHECK(memcmp(pkt + W2_HELLO_LEN + W2_AUTH_ID_LEN, want, W2_AUTH_TAG_LEN) != 0);
+    CHECK_EQ(hmac_locked, 0);
 }
 
 int main(void)

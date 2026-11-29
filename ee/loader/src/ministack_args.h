@@ -15,8 +15,8 @@
  * @return new length written to out (> 0);
  *         0 when args do not ask for DHCP (static ip= or none: left alone,
  *         out untouched);
- *         -1 when addr is malformed or too long, or the result does not fit
- *         in out
+ *         -1 when addr is malformed (every address in it must be a full
+ *         dotted quad) or the result does not fit in out
  */
 int ministack_args_set_ip(const char *args, int arg_len, const char *addr, char *out, int out_size);
 

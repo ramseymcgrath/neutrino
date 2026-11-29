@@ -160,7 +160,10 @@ static void print_iop_args(int arg_len, const char *args)
                 printf("- args[%d]=0\n", args_idx);
             was_null = 1;
         } else if (was_null == 1) {
-            printf("- args[%d]='%s'\n", args_idx, &args[args_idx]);
+            if (strncmp(&args[args_idx], "key=", 4) == 0)
+                printf("- args[%d]='key=<hidden>'\n", args_idx); // udpfs: a shared secret
+            else
+                printf("- args[%d]='%s'\n", args_idx, &args[args_idx]);
             was_null = 0;
         }
         args_idx++;

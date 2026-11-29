@@ -108,6 +108,16 @@ static void test_bad_spec(void)
     CHECK_EQ(ministack_args_set_ip(in, len, "10.0.0.5,ip=dhcp", out, sizeof(out)), -1);
     CHECK_EQ(ministack_args_set_ip(in, len, "10.0.0.5,dhcp_fallback=1.2.3.4", out, sizeof(out)), -1);
     CHECK_EQ(ministack_args_set_ip(in, len, "10.0.0.5,", out, sizeof(out)), -1);
+    /* accepted before, then misread by ministack: an empty mask became a
+     * guessed /24, "192.168..1" became 192.168.0.1 */
+    CHECK_EQ(ministack_args_set_ip(in, len, "192.168.1.10,mask=,gw=192.168.1.1", out, sizeof(out)), -1);
+    CHECK_EQ(ministack_args_set_ip(in, len, "192.168.1.10,gw=192.168..1", out, sizeof(out)), -1);
+    CHECK_EQ(ministack_args_set_ip(in, len, "192.168.1.10,gw=192.168.1", out, sizeof(out)), -1);
+    CHECK_EQ(ministack_args_set_ip(in, len, "192.168.1.10,gw=192.168.1.256", out, sizeof(out)), -1);
+    CHECK_EQ(ministack_args_set_ip(in, len, "192.168.1.10,gw=192.168.1.1x", out, sizeof(out)), -1);
+    CHECK_EQ(ministack_args_set_ip(in, len, "dhcp", out, sizeof(out)), -1);
+    CHECK_EQ(ministack_args_set_ip(in, len, "10.0.0", out, sizeof(out)), -1);
+    CHECK_EQ(ministack_args_set_ip(in, len, "10.0.0.5.6", out, sizeof(out)), -1);
     CHECK_EQ(ministack_args_set_ip(in, len, "1234567890.1234567,gw=10.0.0.1", out, sizeof(out)), -1);
     CHECK_EQ(ministack_args_set_ip(in, len, "255.255.255.255,mask=255.255.255.255,gw=255.255.255.2550", out, sizeof(out)), -1);
 }

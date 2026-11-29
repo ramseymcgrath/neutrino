@@ -639,6 +639,7 @@ typedef struct
     uint32_t hlen;
     const void *data;
     uint32_t dlen;
+    uint8_t sign; /* signed HELLO: conn_poll fills in the tag (hello_sign) */
 } txd_t;
 
 static void build_ack(conn_t *c, uint16_t trig, uint16_t cum, uint32_t lo, uint32_t hi, txd_t *t)
@@ -658,13 +659,13 @@ static void build_ack(conn_t *c, uint16_t trig, uint16_t cum, uint32_t lo, uint3
     c->st.acks_tx++;
 }
 
-/* Encode HELLO h into txhdr. With a key: flag it and put the auth block
- * (device id, tag) at the start of the padding. Any P we probe leaves room:
- * the padding is P - 8 bytes and P >= 64. */
+/* Encode HELLO h into txhdr. With a key: flag it and leave room for the
+ * auth block (device id, tag) at the start of the padding. Any P we probe
+ * has the room: the padding is P - 8 bytes and P >= 64. The tag is computed
+ * later, by hello_sign: we hold the lock here, and on the IOP that means
+ * interrupts are off. */
 static void hello_build(conn_t *c, w2_hello_t *h, txd_t *t)
 {
-    uint8_t mac[HS_DIGEST_LEN];
-
     t->data = NULL;
     if (!c->auth_on || h->pad_len < W2_AUTH_LEN) {
         t->hlen = (uint32_t)w2_hello_encode(c->txhdr, h);
@@ -674,10 +675,20 @@ static void hello_build(conn_t *c, w2_hello_t *h, txd_t *t)
     h->flags |= W2_HELLO_FLAG_AUTH;
     w2_hello_encode(c->txhdr, h);
     memcpy(c->txhdr + W2_HELLO_LEN, c->auth_id, W2_AUTH_ID_LEN);
-    hs_hmac(&c->auth_work, c->auth_key, CONN_AUTH_KEY_LEN, c->txhdr, W2_HELLO_LEN + W2_AUTH_ID_LEN, mac);
-    memcpy(c->txhdr + W2_HELLO_LEN + W2_AUTH_ID_LEN, mac, W2_AUTH_TAG_LEN);
+    memset(c->txhdr + W2_HELLO_LEN + W2_AUTH_ID_LEN, 0, W2_AUTH_TAG_LEN);
     t->hlen = W2_HELLO_LEN + W2_AUTH_LEN;
     t->dlen = h->pad_len - W2_AUTH_LEN;
+    t->sign = 1;
+}
+
+/* Fill in the tag of the signed HELLO in txhdr. Network thread, lock not
+ * held: txhdr, the key and auth_work belong to this thread. */
+static void hello_sign(conn_t *c)
+{
+    uint8_t mac[HS_DIGEST_LEN];
+
+    hs_hmac(&c->auth_work, c->auth_key, CONN_AUTH_KEY_LEN, c->txhdr, W2_HELLO_LEN + W2_AUTH_ID_LEN, mac);
+    memcpy(c->txhdr + W2_HELLO_LEN + W2_AUTH_ID_LEN, mac, W2_AUTH_TAG_LEN);
 }
 
 static void build_data(conn_t *c, uint16_t seq, const conn_txpkt_t *p, txd_t *t)
@@ -1029,8 +1040,13 @@ uint32_t conn_poll(conn_t *c)
     for (;;) {
         now = c->ops.now_us(c->ops.ctx);
         enter(c);
+        t.sign = 0;
         while (next_tx(c, now, &t)) {
             leave(c);
+            if (t.sign) {
+                hello_sign(c);
+                t.sign = 0;
+            }
             c->ops.send(c->ops.ctx, t.ip, t.port, c->txhdr, t.hlen, t.data, t.dlen);
             enter(c);
         }

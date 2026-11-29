@@ -9,6 +9,7 @@
 #include "ministack_ip.h"
 #include "udptty.h"
 #include "dhcp.h"
+#include "ip_route.h"
 #include "ministack_netcfg.h"
 
 IRX_ID(MODNAME, 0x1, 0x0);
@@ -25,15 +26,19 @@ const ms_netcfg_t *ms_get_netcfg(void)
 
 static uint32_t parse_ip(const char *sIP)
 {
-    int cp = 0;
+    int cp = 0, digits = 0;
     uint32_t part[4] = {0,0,0,0};
 
     while(*sIP != 0) {
         if(*sIP == '.') {
+            if (digits == 0)
+                return 0; // Empty part ("1..2.3")
+            digits = 0;
             cp++;
             if (cp >= 4)
                 return 0; // Too many dots
         } else if(*sIP >= '0' && *sIP <= '9') {
+            digits++;
             part[cp] = (part[cp] * 10) + (*sIP - '0');
             if (part[cp] > 255)
                 return 0; // Too big number
@@ -43,8 +48,8 @@ static uint32_t parse_ip(const char *sIP)
         sIP++;
     }
 
-    if (cp != 3)
-        return 0; // Too little dots
+    if (cp != 3 || digits == 0)
+        return 0; // Too little dots, or nothing after the last one
 
     return IP_ADDR((uint8_t)part[0], (uint8_t)part[1], (uint8_t)part[2], (uint8_t)part[3]);
 }
@@ -59,7 +64,8 @@ static uint32_t parse_ip(const char *sIP)
  *   mask=a.b.c.d        with a static ip=: subnet mask (default 255.255.255.0
  *                       when gw= is given)
  *   gw=a.b.c.d          with a static ip=: router for destinations outside
- *                       the subnet. Without it nothing is routed.
+ *                       the subnet; it must be in our subnet itself.
+ *                       Without it nothing is routed.
  *                       DHCP takes both from the lease instead.
  * Without ip=, or if DHCP fails without dhcp_fallback=, ministack uses its
  * built-in default address.
@@ -105,8 +111,13 @@ int _start(int argc, char *argv[])
     if (use_dhcp) {
         dhcp_reply_t lease;
         if (dhcp_acquire(prev_ip, &lease) == 0) {
+            /* The lease's route replaces any mask=/gw=. A lease without a
+             * mask gives no route: guessing one could send a neighbour's
+             * packets to the router. */
             mask = lease.mask;
-            gw   = lease.router;
+            gw   = lease.mask != 0 ? lease.router : 0;
+            if (lease.mask == 0 && lease.router != 0)
+                M_PRINTF("dhcp: lease has no subnet mask, not routing\n");
             g_netcfg.server  = lease.server_id;
             g_netcfg.lease_s = lease.lease_s;
             g_netcfg.flags   = MS_NETCFG_DHCP;
@@ -119,6 +130,13 @@ int _start(int argc, char *argv[])
     }
     if (gw != 0 && mask == 0)
         mask = IP_ADDR(255, 255, 255, 0);
+    if ((gw != 0 || mask != 0) && !ip_route_ok(ms_ip_get_ip(), mask, gw)) {
+        /* e.g. a router outside our subnet, which ARP could never find */
+        if (gw != 0)
+            M_PRINTF("mask/gw do not fit our address, not routing\n");
+        mask = 0;
+        gw   = 0;
+    }
     ms_ip_set_route(mask, gw);
     g_netcfg.ip     = ms_ip_get_ip();
     g_netcfg.mask   = mask;

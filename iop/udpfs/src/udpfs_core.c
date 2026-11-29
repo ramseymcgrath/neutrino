@@ -144,8 +144,17 @@ void udpfs_core_parse_args(int argc, char *argv[])
     for (i = 1; i < argc; i++) {
         const char *v;
         if (na_arg_is(argv[i], "server=", &v)) {
-            if (na_parse_server(v, &g_server_ip, &g_server_port) != 0)
+            /* The last server= wins, whole: no port left over from an
+             * earlier one, and a bad one means broadcast, as logged. */
+            uint32_t ip = 0;
+            uint16_t port = 0;
+            if (na_parse_server(v, &ip, &port) != 0) {
                 printf("UDPFS: bad %s, finding the server by broadcast\n", argv[i]);
+                ip = 0;
+                port = 0;
+            }
+            g_server_ip = ip;
+            g_server_port = port;
         } else if (na_arg_is(argv[i], "key=", &v)) {
             g_have_key = na_parse_key(v, g_key) == 0;
             if (!g_have_key) /* the key itself is never printed */

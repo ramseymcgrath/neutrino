@@ -36,11 +36,28 @@ static void test_no_route_configured(void)
     CHECK_EQ(ip_next_hop(IP(203, 0, 113, 7), ME, 0, GW), IP(203, 0, 113, 7));
 }
 
+static void test_route_ok(void)
+{
+    CHECK(ip_route_ok(ME, MASK, GW));
+    CHECK(ip_route_ok(IP(10, 1, 1, 20), IP(255, 255, 0, 0), IP(10, 1, 0, 1)));
+    CHECK(ip_route_ok(ME, IP(255, 255, 255, 252), IP(192, 168, 3, 49)));
+    /* a router ARP could never find: outside our subnet, or ourselves */
+    CHECK(!ip_route_ok(ME, MASK, IP(192, 168, 4, 1)));
+    CHECK(!ip_route_ok(ME, MASK, ME));
+    CHECK(!ip_route_ok(ME, MASK, 0));
+    /* not a mask */
+    CHECK(!ip_route_ok(ME, 0, GW));
+    CHECK(!ip_route_ok(ME, 0xFFFFFFFF, GW));
+    CHECK(!ip_route_ok(ME, IP(255, 0, 255, 0), GW));
+    CHECK(!ip_route_ok(ME, IP(0, 0, 0, 255), GW));
+}
+
 int main(void)
 {
     RUN(test_on_link);
     RUN(test_off_link_uses_router);
     RUN(test_broadcast_never_routed);
     RUN(test_no_route_configured);
+    RUN(test_route_ok);
     return DONE("test_ip_route");
 }
