@@ -14,6 +14,15 @@
  *       server=a.b.c.d[:port]  udpfs server that broadcast cannot reach, or
  *                   host.name[:port] (DNS server from the DHCP lease)
  *       key=<32 hex>           udpfs key for a server that requires one
+ *       -boot    unattended, for the boot loader: no questions, then run
+ *                the first next= that exists, whatever the sync did (no
+ *                network, server down, bad files: the old set boots).
+ *                Hold SELECT while it starts to skip the sync.
+ *       next=<path>   program to run after a -boot sync (up to 3, tried
+ *                in order), e.g. next=mass0:/neutrino/nhddl-v2.elf
+ *       --       every argument after this goes to the next= program
+ * With a key (here or in nhddl.yaml) the manifest must be signed with it
+ * (MANIFEST.sig, scripts/mkmanifest.sh) or nothing is synced.
  * Without server=/key= here, udpfs_server and udpfs_key are read from the
  * HDD's neutrino/nhddl.yaml, so a PS2 set up for a remote server syncs from
  * it too. A static ip= cannot reach a server outside its subnet (no router
@@ -23,6 +32,8 @@
 #define NEWLIB_PORT_AWARE /* fileXio used directly, never mixed with newlib fds */
 #include <debug.h>
 #include <delaythread.h>
+#include <elf-loader.h>
+#include <fcntl.h>
 #include <fileXio_rpc.h>
 #include <iopcontrol.h>
 #include <iopheap.h>
@@ -37,6 +48,7 @@
 #include <string.h>
 
 #include "../../common/include/ministack_netcfg.h"
+#include "hmac.h"
 #include "manifest.h"
 #include "sync.h"
 #include "vfs_ps2.h"
@@ -207,9 +219,52 @@ static int load_irx(const char *name, unsigned char *buf, unsigned int size, con
 /* ---- main ---- */
 static int g_exit_code;
 
+/* -boot: what runs next */
+#define MAX_NEXT     3
+#define MAX_NEXT_ARG 8
+static int g_boot;
+static const char *g_next[MAX_NEXT];
+static int g_nnext;
+static char *g_next_argv[1 + MAX_NEXT_ARG];
+static int g_next_argc;
+
+static int file_exists(const char *path)
+{
+    int fd = fileXioOpen(path, O_RDONLY);
+    if (fd < 0)
+        return 0;
+    fileXioClose(fd);
+    return 1;
+}
+
+/* Runs the first next= that exists; returns only if none could be run. */
+static void boot_next(void)
+{
+    int i;
+    for (i = 0; i < g_nnext; i++) {
+        if (!file_exists(g_next[i])) {
+            logf_("next: %s not found\n", g_next[i]);
+            continue;
+        }
+        logf_("Starting %s\n", g_next[i]);
+        delay_ms(200);
+        /* elf-loader passes the path as the program's argv[0] itself */
+        LoadELFFromFile(g_next[i], g_next_argc, &g_next_argv[1]);
+        logf_("next: %s did not start\n", g_next[i]);
+    }
+    logf_("ERROR: nothing to start (next= missing or not found)\n");
+}
+
+static char g_dev[8] = "mass0:"; /* the drive synced to */
+
 static void finish(void)
 {
-    fileXioSync("mass0:", 0);
+    fileXioSync(g_dev, 0);
+    if (g_boot) {
+        /* time to read the result, longer when something went wrong */
+        delay_ms(g_exit_code == 0 ? 1500 : 4000);
+        boot_next();
+    }
     logf_("\nPress X to exit.\n");
     if (!g_pad_ok)
         logf_("(no pad: waiting for one in port 1)\n");
@@ -236,6 +291,7 @@ static int find_drive(char *dst_root, char *bak_root, size_t n)
         snprintf(p, sizeof(p), "mass%d:/neutrino", i);
         if (vfs_ps2_isdir(p)) {
             snprintf(dst_root, n, "mass%d:/neutrino", i);
+            snprintf(g_dev, sizeof(g_dev), "mass%d:", i);
             snprintf(bak_root, n, "mass%d:/neutrino-bak", i);
             logf_("HDD: %s found%s\n", dst_root, i ? " (NOT mass0!)" : "");
             return 0;
@@ -254,21 +310,32 @@ static int find_drive(char *dst_root, char *bak_root, size_t n)
  * two argv did not set. A missing file or setting is normal: the server is
  * then found by broadcast. The key is never logged.
  */
-static void read_server_cfg(vfs_t *fs, const char *dst_root, char *server, uint32_t server_n, char *key,
-                            uint32_t key_n)
+/* 0 = read (or no nhddl.yaml); -1 = the file or its key cannot be used:
+ * the caller must not sync then, since a key may have been meant. */
+static int read_server_cfg(vfs_t *fs, const char *dst_root, char *server, uint32_t server_n, char *key,
+                           uint32_t key_n)
 {
     char path[64];
     uint8_t *buf = NULL;
     uint32_t len = 0;
+    int r, bad = 0;
 
     snprintf(path, sizeof(path), "%s/nhddl.yaml", dst_root);
-    if (fs->read_all(fs->ctx, path, &buf, &len, 64 * 1024) != 0)
-        return;
+    r = fs->read_all(fs->ctx, path, &buf, &len, 64 * 1024);
+    if (r == SYNC_ENOENT)
+        return 0;
+    if (r != 0) {
+        logf_("ERROR: cannot read %s (%d)\n", path, r);
+        return -1;
+    }
     if (!server[0] && yamlcfg_get((const char *)buf, len, "udpfs_server", server, server_n) < 0)
         logf_("nhddl.yaml: udpfs_server too long, ignored\n");
-    if (!key[0] && yamlcfg_get((const char *)buf, len, "udpfs_key", key, key_n) < 0)
-        logf_("nhddl.yaml: udpfs_key too long, ignored\n");
+    if (!key[0] && yamlcfg_get((const char *)buf, len, "udpfs_key", key, key_n) < 0) {
+        logf_("ERROR: nhddl.yaml: udpfs_key is not a 32-digit hex key\n");
+        bad = 1;
+    }
     free(buf);
+    return bad ? -1 : 0;
 }
 
 int main(int argc, char *argv[])
@@ -279,6 +346,8 @@ int main(int argc, char *argv[])
     static const char dhcp_args[] = "ip=dhcp\0dhcp_fallback=192.168.3.5";
     char ipargs[40];
     char server[72] = "", key[33] = "", fsargs[128];
+    uint8_t keybin[SYNC_KEY_LEN];
+    int key_ok = 0, skip = 0;
     int fsargs_len = 0, have_drive;
     int ipargs_len = sizeof(dhcp_args), use_dhcp = 1;
     int dry = 0, ask = 1, i, r;
@@ -287,7 +356,20 @@ int main(int argc, char *argv[])
     sync_result_t res;
 
     for (i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "-n") == 0) {
+        if (strcmp(argv[i], "--") == 0) {
+            /* ExecPS2 hands the program at most 16 args in a small buffer */
+            size_t total = 0;
+            for (i++; i < argc && g_next_argc < MAX_NEXT_ARG && total + strlen(argv[i]) < 160; i++) {
+                total += strlen(argv[i]) + 1;
+                g_next_argv[1 + g_next_argc++] = argv[i];
+            }
+            break;
+        } else if (strcmp(argv[i], "-boot") == 0) {
+            g_boot = 1;
+            ask = 0;
+        } else if (strncmp(argv[i], "next=", 5) == 0 && argv[i][5] && strlen(argv[i]) < 96 && g_nnext < MAX_NEXT) {
+            g_next[g_nnext++] = argv[i] + 5;
+        } else if (strcmp(argv[i], "-n") == 0) {
             dry = 1;
             ask = 0;
         } else if (strcmp(argv[i], "-y") == 0) {
@@ -319,6 +401,10 @@ int main(int argc, char *argv[])
     fileXioInit();
     if (LOAD(sio2man, NULL, 0) == 0 && LOAD(padman, NULL, 0) == 0)
         pad_start();
+    if (g_boot) {
+        logf_("Boot mode: then %s%s\n", g_nnext ? g_next[0] : "(no next=!)", g_nnext > 1 ? " ..." : "");
+        skip = (pad_buttons() & PAD_SELECT) != 0;
+    }
     r = LOAD(dev9_ns, NULL, 0);
     if (r < 0)
         logf_("ERROR: dev9 did not load (network adapter missing?)\n");
@@ -328,8 +414,41 @@ int main(int argc, char *argv[])
     /* The drive first: its nhddl.yaml may name the server to sync from */
     have_drive = find_drive(dst_root, bak_root, sizeof(dst_root));
     vfs_ps2_init(&fs);
-    if (have_drive == 0)
-        read_server_cfg(&fs, dst_root, server, sizeof(server), key, sizeof(key));
+    if (skip) {
+        /* after the drive: next= is usually on it */
+        logf_("SELECT held: sync skipped\n");
+        finish();
+    }
+    if (have_drive < 0) {
+        g_exit_code = 2;
+        finish(); /* no drive: nothing to sync to, skip the network */
+    }
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.fs = &fs;
+    cfg.log = logf_;
+    cfg.src_root = SRC_ROOT;
+    cfg.dst_root = dst_root;
+    cfg.bak_root = bak_root;
+    if (!dry && sync_recover(&cfg) > 0)
+        logf_("Recovered the files of a cut-off sync\n");
+    if (read_server_cfg(&fs, dst_root, server, sizeof(server), key, sizeof(key)) < 0) {
+        logf_("Nothing will be synced (a key may be meant; fix nhddl.yaml)\n");
+        g_exit_code = 4;
+        finish();
+    }
+    if (key[0]) {
+        key_ok = sync_parse_key(key, keybin) == 0;
+        if (!key_ok) {
+            logf_("ERROR: udpfs key is not 32 hex digits, nothing will be synced\n");
+            g_exit_code = 4;
+            finish();
+        }
+    } else if (g_boot) {
+        /* unattended, then runs what it fetched: only from a signed set */
+        logf_("Boot mode needs a udpfs key (signed manifest): sync skipped\n");
+        g_exit_code = 4;
+        finish();
+    }
     if (server[0])
         fsargs_len += snprintf(&fsargs[fsargs_len], sizeof(fsargs) - fsargs_len, "server=%s", server) + 1;
     if (key[0])
@@ -352,18 +471,7 @@ int main(int argc, char *argv[])
             logf_("PS2 %s\n", ipargs);
     }
     logf_("Connecting to udpfs v2 server (up to 15 s)...\n");
-
-    if (have_drive < 0) {
-        g_exit_code = 2;
-        finish();
-    }
-
-    memset(&cfg, 0, sizeof(cfg));
-    cfg.fs = &fs;
-    cfg.log = logf_;
-    cfg.src_root = SRC_ROOT;
-    cfg.dst_root = dst_root;
-    cfg.bak_root = bak_root;
+    cfg.key = key_ok ? keybin : NULL;
 
     if (sync_load_manifest(&cfg, &m) < 0) {
         logf_("Nothing changed. Is ps2-udpfs-v2 up and NEUTRINO-V2/MANIFEST.* there?\n");

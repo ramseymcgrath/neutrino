@@ -7,7 +7,7 @@
 /*
  * Find "name: value" in text (len bytes, not NUL-terminated) and copy the
  * value to out (n bytes, NUL-terminated). Leading blanks, a trailing
- * "# comment" and trailing blanks are dropped. Lines that are commented out
+ * "# comment", trailing blanks and one pair of matching quotes are dropped. Lines that are commented out
  * ("#name: ...") or disabled the NHDDL way ("$name: ...") do not count, nor
  * does an empty value. The last match wins.
  *

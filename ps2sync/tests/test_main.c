@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "../src/hmac.h"
 #include "../src/manifest.h"
 #include "../src/sha256.h"
 #include "../src/sync.h"
@@ -205,6 +206,7 @@ static int count_tmp(void)
     return c;
 }
 
+static uint32_t g_serial = 5;
 static void make_manifest(void)
 {
     char txt[1024] = "", line[256], sum[128];
@@ -213,6 +215,7 @@ static void make_manifest(void)
     uint8_t h[32];
     char hx[65];
     int i;
+    snprintf(txt, sizeof(txt), "# serial %u\n", (unsigned)g_serial);
     for (i = 0; i < 3; i++) {
         sha256(data[i], strlen(data[i]), h);
         sha256_hex(h, hx);
@@ -244,6 +247,7 @@ static void setup(int dry)
     g_cfg.dst_root = "mass0:/neutrino";
     g_cfg.bak_root = "mass0:/neutrino-bak";
     g_cfg.dry_run = dry;
+    g_cfg.key = NULL;
     g_lastlog[0] = 0;
 }
 
@@ -300,7 +304,8 @@ static void test_sync_fresh_drive(void)
     CHECK(sync_load_manifest(&g_cfg, &g_m) == 0);
     CHECK(sync_run(&g_cfg, &g_m, &r) == 0 && r.ok == 3 && r.run_id == 0);
     CHECK(dst_is(F1, C1) && dst_is(F2, C2) && dst_is(F3, C3));
-    CHECK(!exists("mass0:/neutrino-bak"));
+    CHECK(!exists("mass0:/neutrino-bak/0001")); /* nothing to back up */
+    CHECK(!exists("mass0:/neutrino-bak/commit.journal"));
 }
 
 static void test_sync_dry(void)
@@ -343,16 +348,20 @@ static void test_sync_failures(void)
     put_src(F2, "name = \"UDPFS driver\"\nargs = [\"ip=192.168.3.5\"]XX");
     g_fs.writes = 0;
     CHECK(sync_run(&g_cfg, &g_m, &r) < 0);
-    CHECK(r.fail == 1 && r.ok == 2);
+    CHECK(r.fail == 1 && r.ok == 0);
+    /* one bad file: nothing changes, not even the good ones */
     CHECK(dst_is(F2, "name = \"UDPFS driver\"\nargs = [\"ip=192.168.3.5\"]\x13\x37"));
+    CHECK(dst_is(F1, "IRX module bytes v1") && !exists("mass0:/neutrino/config/new-file.toml"));
     CHECK(!exists("mass0:/neutrino-bak/0001/config/bsd-udpfs.toml"));
+    CHECK(count_tmp() == 0);
+    CHECK(strstr(g_lastlog, "Nothing changed: 1 file(s) failed") != NULL);
 
     /* source fetch fails (server gone) */
     setup(0);
     CHECK(sync_load_manifest(&g_cfg, &g_m) == 0);
     g_fs.fail_read = "udpfs:/NEUTRINO-V2/config";
-    CHECK(sync_run(&g_cfg, &g_m, &r) < 0 && r.fail == 2 && r.ok == 1);
-    CHECK(dst_is(F1, C1));
+    CHECK(sync_run(&g_cfg, &g_m, &r) < 0 && r.fail == 2 && r.ok == 0);
+    CHECK(dst_is(F1, "IRX module bytes v1") && count_tmp() == 0);
 
     /* destination unreadable (I/O error, not missing) -> FAIL, no write */
     setup(0);
@@ -366,22 +375,38 @@ static void test_sync_failures(void)
     setup(0);
     CHECK(sync_load_manifest(&g_cfg, &g_m) == 0);
     g_fs.corrupt_write = "bsd-udpfs.toml.sync-tmp";
-    CHECK(sync_run(&g_cfg, &g_m, &r) < 0 && r.fail == 1 && r.ok == 2);
+    CHECK(sync_run(&g_cfg, &g_m, &r) < 0 && r.fail == 1 && r.ok == 0);
+    CHECK(dst_is(F1, "IRX module bytes v1"));
     CHECK(dst_is(F2, "name = \"UDPFS driver\"\nargs = [\"ip=192.168.3.5\"]\x13\x37"));
     CHECK(count_tmp() == 0);
 
-    /* backup cannot be written -> FAIL, live untouched */
+    /* backup cannot be written (at commit) -> FAIL, old set kept */
     setup(0);
     CHECK(sync_load_manifest(&g_cfg, &g_m) == 0);
-    g_fs.fail_write = "neutrino-bak";
-    CHECK(sync_run(&g_cfg, &g_m, &r) < 0 && r.fail == 2 && r.ok == 1);
-    CHECK(dst_is(F1, "IRX module bytes v1") && dst_is(F3, C3));
+    g_fs.fail_write = "neutrino-bak/0001";
+    CHECK(sync_run(&g_cfg, &g_m, &r) < 0 && r.fail == 1 && r.ok == 0);
+    CHECK(dst_is(F1, "IRX module bytes v1") && !exists("mass0:/neutrino/config/new-file.toml"));
+    CHECK(count_tmp() == 0 && !exists("mass0:/neutrino-bak/commit.journal"));
+
+    /* journal cannot be written -> nothing changes */
+    setup(0);
+    CHECK(sync_load_manifest(&g_cfg, &g_m) == 0);
+    g_fs.fail_write = "commit.journal";
+    CHECK(sync_run(&g_cfg, &g_m, &r) < 0 && r.ok == 0);
+    CHECK(dst_is(F1, "IRX module bytes v1") && count_tmp() == 0);
+
+    /* staging fails late: no backup directory is left behind */
+    setup(0);
+    CHECK(sync_load_manifest(&g_cfg, &g_m) == 0);
+    put_src(F3, "tampered");
+    CHECK(sync_run(&g_cfg, &g_m, &r) < 0 && r.fail == 1);
+    CHECK(!exists("mass0:/neutrino-bak/0001"));
 
     /* backup reads back wrong -> FAIL, live untouched */
     setup(0);
     CHECK(sync_load_manifest(&g_cfg, &g_m) == 0);
     g_fs.corrupt_write = "neutrino-bak/0001/modules";
-    CHECK(sync_run(&g_cfg, &g_m, &r) < 0 && r.fail == 1 && r.ok == 2);
+    CHECK(sync_run(&g_cfg, &g_m, &r) < 0 && r.fail == 1 && r.ok == 0);
     CHECK(dst_is(F1, "IRX module bytes v1"));
 
     /* old file cannot be removed -> FAIL, live untouched, tmp cleaned */
@@ -391,9 +416,11 @@ static void test_sync_failures(void)
     CHECK(sync_run(&g_cfg, &g_m, &r) < 0 && r.fail == 1);
     g_fs.fail_remove = NULL;
     CHECK(dst_is(F1, "IRX module bytes v1"));
+    CHECK(dst_is(F2, "name = \"UDPFS driver\"\nargs = [\"ip=192.168.3.5\"]\x13\x37"));
+    CHECK(!exists("mass0:/neutrino/config/new-file.toml"));
     /* the tmp remove also matched fail_remove; a stale tmp may remain and is
      * replaced on the next run */
-    CHECK(sync_run(&g_cfg, &g_m, &r) == 0 && r.ok == 1 && r.skip == 2);
+    CHECK(sync_run(&g_cfg, &g_m, &r) == 0 && r.ok == 3 && r.skip == 0);
     CHECK(count_tmp() == 0 && dst_is(F1, C1));
 
     /* rename unsupported -> direct write fallback, still verified */
@@ -411,9 +438,13 @@ static void test_sync_failures(void)
     g_fs.corrupt_write = "mass0:/neutrino/config/bsd-udpfs.toml";
     g_fs.corrupt_skip = 1; /* let the .sync-tmp write through */
     g_fs.corrupt_write_count = 1;
-    CHECK(sync_run(&g_cfg, &g_m, &r) < 0 && r.fail == 1 && r.ok == 2);
+    CHECK(sync_run(&g_cfg, &g_m, &r) < 0 && r.fail == 1 && r.ok == 0);
     CHECK(dst_is(F2, "name = \"UDPFS driver\"\nargs = [\"ip=192.168.3.5\"]\x13\x37"));
     CHECK(strstr(g_lastlog, "old file restored") != NULL);
+    /* F1 had already been swapped in: put back, so the old set is whole */
+    CHECK(dst_is(F1, "IRX module bytes v1"));
+    CHECK(strstr(g_lastlog, "UNDO modules/udpfs_ioman.irx") != NULL);
+    CHECK(!exists("mass0:/neutrino/config/new-file.toml"));
     CHECK(count_tmp() == 0);
 
     /* same, but for a new file: the bad file is removed */
@@ -423,8 +454,21 @@ static void test_sync_failures(void)
     g_fs.corrupt_write = "mass0:/neutrino/config/new-file.toml";
     g_fs.corrupt_skip = 1;
     g_fs.corrupt_write_count = 1;
-    CHECK(sync_run(&g_cfg, &g_m, &r) < 0 && r.fail == 1);
+    CHECK(sync_run(&g_cfg, &g_m, &r) < 0 && r.fail == 1 && r.ok == 0);
     CHECK(!exists("mass0:/neutrino/config/new-file.toml"));
+    CHECK(dst_is(F1, "IRX module bytes v1"));
+    CHECK(dst_is(F2, "name = \"UDPFS driver\"\nargs = [\"ip=192.168.3.5\"]\x13\x37"));
+    CHECK(count_tmp() == 0);
+
+    /* power lost during the commit: F1 swapped in, F2 still old with its
+     * staged temp left, F3 not yet there. The next run finishes the set. */
+    setup(0);
+    put_dst(F1, C1);
+    fakefs_put(&g_fs, "mass0:/neutrino/config/bsd-udpfs.toml.sync-tmp", C2, (uint32_t)strlen(C2));
+    fakefs_put(&g_fs, "mass0:/neutrino/config/new-file.toml.sync-tmp", C3, (uint32_t)strlen(C3));
+    CHECK(sync_load_manifest(&g_cfg, &g_m) == 0);
+    CHECK(sync_run(&g_cfg, &g_m, &r) == 0 && r.ok == 2 && r.skip == 1);
+    CHECK(dst_is(F1, C1) && dst_is(F2, C2) && dst_is(F3, C3) && count_tmp() == 0);
 
     /* stale tmp from an interrupted run is overwritten */
     setup(0);
@@ -434,8 +478,218 @@ static void test_sync_failures(void)
     CHECK(count_tmp() == 0 && dst_is(F1, C1));
 }
 
-/* -m MANIFEST.txt MANIFEST.sha256: check a real manifest pair */
-static int check_real(const char *txtp, const char *sump)
+/* ---------------- HMAC and the manifest signature ---------------- */
+static const char *hex32(const uint8_t d[32])
+{
+    static char out[65];
+    sha256_hex(d, out);
+    return out;
+}
+
+static void test_hmac(void)
+{
+    uint8_t k[131], out[32], key[SYNC_KEY_LEN];
+    int i;
+    /* RFC 4231 cases 1, 2 and 6 (key longer than a block) */
+    memset(k, 0x0b, 20);
+    hmac_sha256(k, 20, "Hi There", 8, out);
+    CHECK(strcmp(hex32(out), "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7") == 0);
+    hmac_sha256((const uint8_t *)"Jefe", 4, "what do ya want for nothing?", 28, out);
+    CHECK(strcmp(hex32(out), "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843") == 0);
+    memset(k, 0xaa, 131);
+    hmac_sha256(k, 131, "Test Using Larger Than Block-Size Key - Hash Key First", 54, out);
+    CHECK(strcmp(hex32(out), "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54") == 0);
+
+    /* manifest_sig = HMAC(key, label || txt), as Python's hmac computes it */
+    for (i = 0; i < SYNC_KEY_LEN; i++)
+        key[i] = (uint8_t)i;
+    manifest_sig(key, "abc\n", 4, out);
+    CHECK(strcmp(hex32(out), "16f36bb90f08e8845cd9660df70e3a3b748516f1b39409d90100a5b831762155") == 0);
+
+    /* key parsing */
+    CHECK(sync_parse_key("000102030405060708090A0b0c0d0e0f", k) == 0 && memcmp(k, key, 16) == 0);
+    CHECK(sync_parse_key("000102030405060708090a0b0c0d0e0", k) < 0);   /* 31 digits */
+    CHECK(sync_parse_key("000102030405060708090a0b0c0d0e0f0", k) < 0); /* 33 */
+    CHECK(sync_parse_key("000102030405060708090a0b0c0d0e0g", k) < 0);
+    CHECK(sync_parse_key("", k) < 0);
+    CHECK(ct_memcmp("abcd", "abcd", 4) == 0 && ct_memcmp("abcd", "abce", 4) != 0);
+}
+
+static void put_sig(const uint8_t key[SYNC_KEY_LEN])
+{
+    ff_node_t *n = fakefs_get(&g_fs, "udpfs:/NEUTRINO-V2/MANIFEST.txt");
+    uint8_t mac[32];
+    char line[128];
+    manifest_sig(key, n->data, n->len, mac);
+    snprintf(line, sizeof(line), "%s  MANIFEST.txt\n", hex32(mac));
+    fakefs_put(&g_fs, "udpfs:/NEUTRINO-V2/MANIFEST.sig", line, (uint32_t)strlen(line));
+}
+
+static void test_sync_signed(void)
+{
+    uint8_t key[SYNC_KEY_LEN], other[SYNC_KEY_LEN];
+    sync_result_t r;
+    ff_node_t *n;
+    int i;
+    for (i = 0; i < SYNC_KEY_LEN; i++) {
+        key[i] = (uint8_t)(0x40 + i);
+        other[i] = (uint8_t)(0x41 + i);
+    }
+
+    /* signed with our key: accepted, sync goes ahead */
+    setup(0);
+    put_sig(key);
+    g_cfg.key = key;
+    CHECK(sync_load_manifest(&g_cfg, &g_m) == 0);
+    CHECK(strstr(g_lastlog, "Manifest signature OK") != NULL);
+    CHECK(sync_run(&g_cfg, &g_m, &r) == 0 && r.ok == 3);
+
+    /* a key but no MANIFEST.sig: refused */
+    setup(0);
+    g_cfg.key = key;
+    CHECK(sync_load_manifest(&g_cfg, &g_m) < 0);
+    CHECK(strstr(g_lastlog, "unsigned manifest is refused") != NULL);
+
+    /* signed with another key: refused */
+    setup(0);
+    put_sig(other);
+    g_cfg.key = key;
+    CHECK(sync_load_manifest(&g_cfg, &g_m) < 0);
+    CHECK(strstr(g_lastlog, "MANIFEST.sig does not match") != NULL);
+
+    /* manifest changed after signing, sha256 file updated to match: the
+     * signature still catches it */
+    setup(0);
+    put_sig(key);
+    n = fakefs_get(&g_fs, "udpfs:/NEUTRINO-V2/MANIFEST.txt");
+    n->data[0] = n->data[0] == 'a' ? 'b' : 'a';
+    {
+        uint8_t h[32];
+        char sum[128];
+        sha256(n->data, n->len, h);
+        snprintf(sum, sizeof(sum), "%s  MANIFEST.txt\n", hex32(h));
+        fakefs_put(&g_fs, "udpfs:/NEUTRINO-V2/MANIFEST.sha256", sum, (uint32_t)strlen(sum));
+    }
+    g_cfg.key = key;
+    CHECK(sync_load_manifest(&g_cfg, &g_m) < 0);
+
+    /* garbage signature file */
+    setup(0);
+    fakefs_put(&g_fs, "udpfs:/NEUTRINO-V2/MANIFEST.sig", "nope\n", 5);
+    g_cfg.key = key;
+    CHECK(sync_load_manifest(&g_cfg, &g_m) < 0);
+
+    /* no key: unsigned manifests still work (LAN, broadcast) */
+    setup(0);
+    g_cfg.key = NULL;
+    CHECK(sync_load_manifest(&g_cfg, &g_m) == 0);
+    CHECK(strstr(g_lastlog, "not signed-checked") != NULL);
+}
+
+static void test_sync_recover(void)
+{
+    sync_result_t r;
+    /* cut off mid-commit: F1's live file removed, its checked temp left,
+     * journal present. Recovery (no network) puts it back. */
+    setup(0);
+    fakefs_put(&g_fs, "mass0:/neutrino/modules/udpfs_ioman.irx.sync-tmp", C1, (uint32_t)strlen(C1));
+    {
+        ff_node_t *n = fakefs_get(&g_fs, "mass0:/neutrino/modules/udpfs_ioman.irx");
+        free(n->data);
+        n->data = NULL;
+        n->used = 0;
+    }
+    fakefs_put(&g_fs, "mass0:/neutrino/config/bsd-udpfs.toml.sync-tmp", C2, (uint32_t)strlen(C2));
+    {
+        static const char j[] = "modules/udpfs_ioman.irx\nconfig/bsd-udpfs.toml\n../evil\n";
+        fakefs_put(&g_fs, "mass0:/neutrino-bak/commit.journal", j, (uint32_t)strlen(j));
+    }
+    CHECK(sync_recover(&g_cfg) == 1);
+    CHECK(dst_is(F1, C1));
+    /* F2's live file was still there: left for the sync to finish */
+    CHECK(dst_is(F2, "name = \"UDPFS driver\"\nargs = [\"ip=192.168.3.5\"]\x13\x37"));
+    CHECK(!exists("mass0:/neutrino-bak/commit.journal"));
+    CHECK(!exists("mass0:/evil"));
+    CHECK(sync_recover(&g_cfg) == 0); /* nothing left to do */
+    CHECK(sync_load_manifest(&g_cfg, &g_m) == 0);
+    CHECK(sync_run(&g_cfg, &g_m, &r) == 0 && r.ok == 2 && r.skip == 1 && count_tmp() == 0);
+}
+
+static void test_sync_serial(void)
+{
+    uint8_t key[SYNC_KEY_LEN];
+    sync_result_t r;
+    int i;
+    for (i = 0; i < SYNC_KEY_LEN; i++)
+        key[i] = (uint8_t)(0x40 + i);
+
+    /* a successful signed sync stores the serial */
+    g_serial = 7;
+    setup(0);
+    put_sig(key);
+    g_cfg.key = key;
+    CHECK(sync_load_manifest(&g_cfg, &g_m) == 0 && g_m.has_serial && g_m.serial == 7);
+    CHECK(sync_run(&g_cfg, &g_m, &r) == 0);
+    CHECK(sync_stored_serial(&g_cfg) == 7);
+
+    /* an older signed manifest (replay) is refused; equal is fine */
+    g_serial = 6;
+    make_manifest();
+    put_sig(key);
+    CHECK(sync_load_manifest(&g_cfg, &g_m) < 0);
+    CHECK(strstr(g_lastlog, "older than 7") != NULL);
+    g_serial = 7;
+    make_manifest();
+    put_sig(key);
+    CHECK(sync_load_manifest(&g_cfg, &g_m) == 0);
+    CHECK(sync_run(&g_cfg, &g_m, &r) == 0 && r.skip == 3);
+
+    /* a signed manifest without a serial is refused */
+    g_serial = 5;
+    setup(0);
+    {
+        /* drop the serial line from the generated manifest, re-sum, re-sign */
+        ff_node_t *n = fakefs_get(&g_fs, "udpfs:/NEUTRINO-V2/MANIFEST.txt");
+        char *nl = memchr(n->data, '\n', n->len);
+        uint32_t cut = (uint32_t)(nl - (char *)n->data) + 1;
+        uint8_t h[32];
+        char sum[128];
+        memmove(n->data, n->data + cut, n->len - cut);
+        n->len -= cut;
+        sha256(n->data, n->len, h);
+        snprintf(sum, sizeof(sum), "%s  MANIFEST.txt\n", hex32(h));
+        fakefs_put(&g_fs, "udpfs:/NEUTRINO-V2/MANIFEST.sha256", sum, (uint32_t)strlen(sum));
+    }
+    put_sig(key);
+    g_cfg.key = key;
+    CHECK(sync_load_manifest(&g_cfg, &g_m) < 0);
+    CHECK(strstr(g_lastlog, "no '# serial'") != NULL);
+
+    /* manifest parser: serial forms, reserved and case-clashing names */
+    {
+        static manifest_t m;
+        char err[128];
+        const char *h = "0000000000000000000000000000000000000000000000000000000000000000";
+        char txt[512];
+        snprintf(txt, sizeof(txt), "# serial 12\n%s  a.elf\n", h);
+        CHECK(manifest_parse(txt, strlen(txt), &m, err, sizeof(err)) == 1 && m.serial == 12);
+        snprintf(txt, sizeof(txt), "# serial 1x\n%s  a.elf\n", h);
+        CHECK(manifest_parse(txt, strlen(txt), &m, err, sizeof(err)) < 0);
+        snprintf(txt, sizeof(txt), "# serial 1\n# serial 2\n%s  a.elf\n", h);
+        CHECK(manifest_parse(txt, strlen(txt), &m, err, sizeof(err)) < 0);
+        snprintf(txt, sizeof(txt), "%s  a.elf.sync-tmp\n", h);
+        CHECK(manifest_parse(txt, strlen(txt), &m, err, sizeof(err)) < 0);
+        snprintf(txt, sizeof(txt), "%s  Mod/A.irx\n%s  mod/a.IRX\n", h, h);
+        CHECK(manifest_parse(txt, strlen(txt), &m, err, sizeof(err)) < 0);
+        snprintf(txt, sizeof(txt), "# a comment\n%s  a.elf\n", h);
+        CHECK(manifest_parse(txt, strlen(txt), &m, err, sizeof(err)) == 1 && !m.has_serial);
+    }
+    g_serial = 5;
+}
+
+/* -m MANIFEST.txt MANIFEST.sha256 [MANIFEST.sig <key hex>]: check a real
+ * manifest (and its signature, made by scripts/mkmanifest.sh) */
+static int check_real(const char *txtp, const char *sump, const char *sigp, const char *keyhex)
 {
     static manifest_t m;
     static char txt[256 * 1024], sum[256];
@@ -455,6 +709,22 @@ static int check_real(const char *txtp, const char *sump)
     sha256(txt, tl, got);
     if (memcmp(want, got, 32))
         return printf("manifest sha256 mismatch\n"), 1;
+    if (sigp != NULL) {
+        static char sig[256];
+        uint8_t key[SYNC_KEY_LEN], wsig[32], mac[32];
+        size_t gl;
+        FILE *s = fopen(sigp, "rb");
+        if (!s || sync_parse_key(keyhex, key) < 0)
+            return printf("bad sig file or key\n"), 2;
+        gl = fread(sig, 1, sizeof(sig), s);
+        fclose(s);
+        if (manifest_parse_sumfile(sig, gl, wsig) < 0)
+            return printf("bad sig file\n"), 1;
+        manifest_sig(key, txt, tl, mac);
+        if (ct_memcmp(mac, wsig, 32) != 0)
+            return printf("signature mismatch\n"), 1;
+        printf("signature OK\n");
+    }
     n = manifest_parse(txt, tl, &m, err, sizeof(err));
     if (n < 0)
         return printf("parse: %s\n", err), 1;
@@ -473,6 +743,15 @@ static int yget(const char *text, const char *name, char *out, uint32_t n)
 
 static void test_yamlcfg(void)
 {
+    {
+        char q[40];
+        CHECK(yget("udpfs_key: \"00112233445566778899aabbccddeeff\"\n", "udpfs_key", q, 33) == 1 &&
+              strcmp(q, "00112233445566778899aabbccddeeff") == 0);
+        CHECK(yget("udpfs_key: '0011'\n", "udpfs_key", q, sizeof(q)) == 1 && strcmp(q, "0011") == 0);
+        CHECK(yget("udpfs_key: \"0011'\n", "udpfs_key", q, sizeof(q)) == 1 && strcmp(q, "\"0011'") == 0);
+        CHECK(yget("udpfs_key: \"\"\n", "udpfs_key", q, sizeof(q)) == 0);
+    }
+
     static const char y[] =
         "mode: udpfs # only this\r\n"
         "#udpfs_server: 10.0.0.1\n"
@@ -505,7 +784,9 @@ static void test_yamlcfg(void)
 int main(int argc, char **argv)
 {
     if (argc == 4 && strcmp(argv[1], "-m") == 0)
-        return check_real(argv[2], argv[3]);
+        return check_real(argv[2], argv[3], NULL, NULL);
+    if (argc == 6 && strcmp(argv[1], "-m") == 0)
+        return check_real(argv[2], argv[3], argv[4], argv[5]);
     if (argc > 1 && strcmp(argv[1], "-v") == 0)
         g_quiet = 0;
     test_sha256();
@@ -516,6 +797,10 @@ int main(int argc, char **argv)
     test_sync_fresh_drive();
     test_sync_dry();
     test_sync_failures();
+    test_hmac();
+    test_sync_signed();
+    test_sync_recover();
+    test_sync_serial();
     fakefs_free(&g_fs);
     printf("%d checks, %d failed\n", g_checks, g_fail);
     return g_fail ? 1 : 0;

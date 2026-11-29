@@ -29,6 +29,11 @@ int yamlcfg_get(const char *text, uint32_t len, const char *name, char *out, uin
             v++;
         while (e > v && blank(text[e - 1]))
             e--;
+        /* a quoted value: 'x' or "x" */
+        if (e - v >= 2 && (text[v] == '"' || text[v] == '\'') && text[e - 1] == text[v]) {
+            v++;
+            e--;
+        }
         if (e == v)
             continue;
         if (e - v + 1 > n)

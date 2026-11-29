@@ -7,7 +7,9 @@
 
 #include "manifest.h"
 
-#define SYNC_MAX_FILE (16u * 1024u * 1024u)
+/* Largest file synced. A run holds at most two copies of one file in EE RAM
+ * (32 MB, shared with ps2sync and its heap). */
+#define SYNC_MAX_FILE (8u * 1024u * 1024u)
 #define SYNC_ENOENT   (-2) /* vfs read_all: file does not exist */
 
 typedef struct vfs {
@@ -34,6 +36,10 @@ typedef struct {
     const char *dst_root; /* "mass0:/neutrino"     */
     const char *bak_root; /* "mass0:/neutrino-bak" */
     int dry_run;
+    /* The udpfs key (SYNC_KEY_LEN bytes), or NULL. With a key the manifest
+     * must carry a valid MANIFEST.sig (HMAC, hmac.h) or nothing is synced:
+     * the files' sha256 sums then all come from the key holder. */
+    const uint8_t *key;
 } sync_cfg_t;
 
 typedef struct {
@@ -51,16 +57,38 @@ sync_action_t sync_decide(int dest_exists, const uint8_t dest_sha[32], const uin
  * (1 if bak_root is missing or empty). */
 int sync_next_run_id(const sync_cfg_t *cfg);
 
-/* Fetch src_root/MANIFEST.txt and MANIFEST.sha256, check the manifest's
- * sha256, parse it. 0 on success; on failure logs why and returns < 0.
- * Nothing is written. */
+/* Fetch src_root/MANIFEST.txt and MANIFEST.sha256 (and MANIFEST.sig with
+ * a key), check them, parse the manifest. With a key the manifest must also
+ * carry a serial no lower than the one last accepted on this drive
+ * (bak_root/serial), so an old signed set cannot be replayed. 0 on success;
+ * on failure logs why and returns < 0. Nothing is written. */
 int sync_load_manifest(const sync_cfg_t *cfg, manifest_t *m);
 
-/* Process every entry. Returns 0 if no file failed. */
-int sync_run(const sync_cfg_t *cfg, const manifest_t *m, sync_result_t *res);
+/* The serial last accepted on this drive (0 = none yet). */
+uint32_t sync_stored_serial(const sync_cfg_t *cfg);
 
-/* One entry (exposed for tests). Returns ACT result code:
- * 0 = OK (copied), 1 = SKIP, 2 = WOULD (dry run), < 0 = FAIL. */
-int sync_one(const sync_cfg_t *cfg, const manifest_entry_t *e, sync_result_t *res);
+/* Before any network: if a run was cut off while swapping files in
+ * (bak_root/commit.journal), put each checked staged file whose live file
+ * is missing in place, so the drive is never left without one. Returns the
+ * number fixed (0 = nothing to do), < 0 on a read error. */
+int sync_recover(const sync_cfg_t *cfg);
+
+/*
+ * Bring the drive in line with the manifest, as one set:
+ *   1. stage: every file that differs is fetched, checked against the
+ *      manifest and written next to the live one as <file>.sync-tmp (read
+ *      back and checked). Nothing else is written; if any file fails here,
+ *      the temp files are removed and nothing changes.
+ *   2. commit: a journal lists the staged files; each live file is backed
+ *      up (bak_root/NNNN/) and replaced by its temp file (checked again).
+ *      If one fails, the files already replaced are restored from their
+ *      backups, so the drive keeps the old set.
+ * A run cut off during the commit is finished by sync_recover at the next
+ * start, then by the next run (ps2sync itself is never in the set).
+ * On success the manifest's serial is stored.
+ * Returns 0 when the drive matches the manifest (or would, in a dry run).
+ * res->ok counts files replaced, res->fail files that stopped the run.
+ */
+int sync_run(const sync_cfg_t *cfg, const manifest_t *m, sync_result_t *res);
 
 #endif
