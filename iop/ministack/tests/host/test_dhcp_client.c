@@ -202,6 +202,7 @@ typedef struct
     uint8_t m[DHCP_MAX_MSG];
     int len;
     uint16_t src_port;
+    int udp_len_extra; /* claim a UDP length beyond the IP datagram */
 } reply_t;
 static reply_t queue[16];
 static int nqueue;
@@ -240,6 +241,12 @@ static reply_t *reply_new(uint32_t delay_ms, uint32_t xid, uint8_t type, uint32_
     return r;
 }
 
+/* option 54 sits right after the 3-byte option 53 in reply_new */
+static void set_server(reply_t *r, uint32_t sid)
+{
+    wr32(&r->m[DHCP_OPTS_OFF + 3 + 2], sid);
+}
+
 static void deliver(const reply_t *r)
 {
     udp_packet_t hdr;
@@ -249,7 +256,8 @@ static void deliver(const reply_t *r)
     hdr.ip.proto = 0x11;
     hdr.udp.port_src = htons(r->src_port);
     hdr.udp.port_dst = htons(68);
-    hdr.udp.len = htons(8 + r->len);
+    hdr.ip.len = htons(20 + 8 + r->len);
+    hdr.udp.len = htons(8 + r->len + r->udp_len_extra);
     memcpy(&hdr.align, r->m, 2);
 
     memset(fifo, 0xee, sizeof(fifo));
@@ -287,7 +295,12 @@ static enum {
     SRV_NOISE,
     SRV_ACK_OTHER_ADDR,
     SRV_SLOW_OFFER,
+    SRV_ROGUE_ACK,
+    SRV_BURST,
+    SRV_BAD_UDP_LEN,
+    SRV_LATE_OLD_XID,
 } scenario;
+static uint32_t first_xid;
 static int discovers, requests;
 
 static void server_on(const sent_t *s)
@@ -331,6 +344,44 @@ static void server_on(const sent_t *s)
             if (s->type == DHCPDISCOVER) {
                 if (discovers == 1)
                     reply_new(3000, s->xid, DHCPOFFER, OFFERED);
+                return;
+            }
+            break;
+        case SRV_ROGUE_ACK:
+            /* another server ACKs the same address before the chosen one */
+            if (s->type == DHCPREQUEST) {
+                set_server(reply_new(2, s->xid, DHCPACK, OFFERED), 0x0a0a0a0a);
+                set_server(reply_new(3, s->xid, DHCPNAK, 0), 0x0a0a0a0a);
+                reply_new(20, s->xid, DHCPACK, OFFERED);
+                return;
+            }
+            break;
+        case SRV_BURST:
+            /* a duplicate OFFER and the ACK land within one 10 ms poll */
+            if (s->type == DHCPREQUEST) {
+                reply_new(1, s->xid, DHCPOFFER, OFFERED);
+                reply_new(2, s->xid, DHCPACK, OFFERED);
+                return;
+            }
+            break;
+        case SRV_BAD_UDP_LEN:
+            /* first OFFER claims more UDP payload than the IP datagram holds */
+            if (s->type == DHCPDISCOVER && discovers == 1) {
+                reply_new(20, s->xid, DHCPOFFER, OFFERED)->udp_len_extra = 100;
+                return;
+            }
+            break;
+        case SRV_LATE_OLD_XID:
+            /* INIT-REBOOT goes unanswered, then its NAK arrives during DISCOVER */
+            if (s->type == DHCPREQUEST && s->server_id == 0) {
+                if (requests == 1) {
+                    first_xid = s->xid;
+                    reply_new(3500, s->xid, DHCPNAK, 0);
+                }
+                return;
+            }
+            if (s->type == DHCPDISCOVER) {
+                reply_new(600, s->xid, DHCPOFFER, OFFERED);
                 return;
             }
             break;
@@ -508,6 +559,50 @@ static void test_slow_offer(void)
     check_common_end();
 }
 
+static void test_rogue_server_ignored(void)
+{
+    dhcp_reply_t l;
+
+    reset(SRV_ROGUE_ACK);
+    CHECK_EQ(dhcp_acquire(0, &l), 0);
+    CHECK_EQ(my_ip, OFFERED);
+    CHECK_EQ(l.server_id, SERVER); /* not the rogue's */
+    CHECK_EQ(nsent, 2);            /* the rogue NAK did not restart */
+    check_common_end();
+}
+
+static void test_burst_not_dropped(void)
+{
+    uint64_t t0;
+
+    reset(SRV_BURST);
+    t0 = now_us;
+    CHECK_EQ(dhcp_acquire(0, NULL), 0);
+    CHECK_EQ(nsent, 2);                       /* no REQUEST retransmit */
+    CHECK((now_us - t0) / 1000 < 200);
+    check_common_end();
+}
+
+static void test_bad_udp_len_ignored(void)
+{
+    reset(SRV_BAD_UDP_LEN);
+    CHECK_EQ(dhcp_acquire(0, NULL), 0);
+    CHECK_EQ(discovers, 2); /* the bogus OFFER was dropped, the retry's taken */
+    CHECK_EQ(my_ip, OFFERED);
+    check_common_end();
+}
+
+static void test_late_reply_for_old_xid(void)
+{
+    reset(SRV_LATE_OLD_XID);
+    CHECK_EQ(dhcp_acquire(0xc0a80377u, NULL), 0);
+    CHECK_EQ(my_ip, OFFERED);
+    CHECK(sent[nsent - 1].xid != first_xid);
+    CHECK_EQ(sent[nsent - 1].type, DHCPREQUEST); /* not restarted by the stale NAK */
+    CHECK_EQ(discovers, 1);
+    check_common_end();
+}
+
 int main(void)
 {
     RUN(test_normal);
@@ -520,5 +615,9 @@ int main(void)
     RUN(test_ignores_noise);
     RUN(test_ack_for_other_address);
     RUN(test_slow_offer);
+    RUN(test_rogue_server_ignored);
+    RUN(test_burst_not_dropped);
+    RUN(test_bad_udp_len_ignored);
+    RUN(test_late_reply_for_old_xid);
     return DONE("test_dhcp_client");
 }

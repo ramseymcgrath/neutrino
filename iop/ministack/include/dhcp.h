@@ -3,6 +3,9 @@
 
 #include "dhcp_proto.h"
 
+/* Leases shorter than this get a warning: they are not renewed */
+#define DHCP_SHORT_LEASE_S (4 * 3600)
+
 /**
  * Acquire a lease and set it as ministack's IP address. Blocks: run it from
  * _start, before anything builds packets with our address (udptty, udpfs).
@@ -11,6 +14,8 @@
  * the address until the next IOP reboot. Renewal (T1/T2) would need a thread
  * or timer, and udpfs caches our address in prebuilt headers, so a changed
  * address would not reach them anyway.
+ *
+ * A lease shorter than DHCP_SHORT_LEASE_S is logged as a warning.
  *
  * @param prev_ip address from an earlier lease to confirm first (RFC 2131
  *                INIT-REBOOT), 0 = start with DISCOVER

@@ -6,13 +6,15 @@
 
 int ministack_args_set_ip(const char *args, int arg_len, const char *addr, char *out, int out_size)
 {
-    int i, n, alen;
+    int i, n, alen, dhcp = 0;
 
     for (i = 0; i < arg_len; i += strlen(&args[i]) + 1) {
         const char *a = &args[i];
-        if (!strncmp(a, "ip=", 3) && strcmp(a + 3, "dhcp") != 0)
-            return 0; /* static address configured */
+        if (!strncmp(a, "ip=", 3))
+            dhcp = !strcmp(a + 3, "dhcp"); /* the last ip= wins, as in ministack */
     }
+    if (!dhcp)
+        return 0; /* static or default address configured */
 
     alen = strlen(addr);
     if (alen == 0 || alen > MAX_ADDR_LEN || 3 + alen + 1 > out_size)

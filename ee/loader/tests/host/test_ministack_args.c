@@ -40,12 +40,23 @@ static void test_keeps_other_args_drops_prev(void)
     CHECK(same(out, n, w));
 }
 
-static void test_no_args_means_dhcp(void)
+static void test_no_ip_left_alone(void)
 {
-    char out[256];
+    char in[256], out[256];
+    const char *a[] = {"foo=1", NULL};
+    /* no ip= means ministack's default address, not DHCP */
+    CHECK_EQ(ministack_args_set_ip(NULL, 0, "10.0.0.5", out, sizeof(out)), 0);
+    CHECK_EQ(ministack_args_set_ip(in, mk(in, a), "10.0.0.5", out, sizeof(out)), 0);
+}
+
+static void test_last_ip_wins(void)
+{
+    char in[256], out[256];
+    const char *a[] = {"ip=dhcp", "ip=10.1.1.1", NULL};
+    const char *b[] = {"ip=10.1.1.1", "ip=dhcp", NULL};
     const char *w[] = {"ip=10.0.0.5", NULL};
-    int n = ministack_args_set_ip(NULL, 0, "10.0.0.5", out, sizeof(out));
-    CHECK(same(out, n, w));
+    CHECK_EQ(ministack_args_set_ip(in, mk(in, a), "10.0.0.5", out, sizeof(out)), 0);
+    CHECK(same(out, ministack_args_set_ip(in, mk(in, b), "10.0.0.5", out, sizeof(out)), w));
 }
 
 static void test_static_left_alone(void)
@@ -74,7 +85,8 @@ int main(void)
 {
     RUN(test_replaces_dhcp);
     RUN(test_keeps_other_args_drops_prev);
-    RUN(test_no_args_means_dhcp);
+    RUN(test_no_ip_left_alone);
+    RUN(test_last_ip_wins);
     RUN(test_static_left_alone);
     RUN(test_bad_addr_and_overflow);
     return DONE("test_ministack_args");

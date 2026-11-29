@@ -52,16 +52,15 @@ static uint32_t parse_ip(const char *sIP)
 /*
  * Arguments:
  *   ip=a.b.c.d          static address
- *   ip=dhcp             lease an address with DHCP (also the default when
- *                       no ip= is given)
+ *   ip=dhcp             lease an address with DHCP
  *   dhcp_prev=a.b.c.d   with DHCP: confirm this earlier lease first
  *                       (INIT-REBOOT), so a reload keeps the same address
- * If DHCP fails, ministack falls back to its built-in default address.
+ * Without ip=, or if DHCP fails, ministack uses its built-in default address.
  */
 int _start(int argc, char *argv[])
 {
     int i;
-    int use_dhcp = 1;
+    int use_dhcp = 0;
     uint32_t prev_ip = 0;
 
     /* Register RX callback with the smap driver, pre-reading 44 bytes (ETH+IP+UDP + app hdr) */
@@ -81,7 +80,8 @@ int _start(int argc, char *argv[])
                 ms_ip_set_ip(ip);
                 use_dhcp = 0;
             } else {
-                M_PRINTF("invalid %s\n", argv[i]);
+                M_PRINTF("invalid %s, using DHCP\n", argv[i]);
+                use_dhcp = 1;
             }
         } else if (!strncmp(argv[i], "dhcp_prev=", 10)) {
             prev_ip = parse_ip(&argv[i][10]);

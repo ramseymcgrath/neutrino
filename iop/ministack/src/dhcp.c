@@ -3,12 +3,15 @@
  *
  * Threads:
  *   - caller (_start): builds and sends every message, waits for replies.
- *   - smap RX thread: dhcp_rx reads and parses a reply, then hands it over
- *     through g_reply/g_have. It never sends.
+ *   - smap RX thread: dhcp_rx reads and parses a reply, then queues it
+ *     (g_q, tagged with the xid it matched). It never sends.
+ * The queue is guarded by disabling interrupts, which keeps the RX thread
+ * (woken by the adapter interrupt) from running during a push or pop.
  *
  * Buffers are allocated for the exchange and freed afterwards, so the client
  * costs no resident RAM beyond its code.
  */
+#include <intrman.h>
 #include <sysmem.h>
 #include <sysclib.h>
 #include <thbase.h>
@@ -33,14 +36,18 @@ typedef struct
 #define ETH_IP_UDP_LEN 42 /* payload offset in the frame (IP header without options) */
 #define PRE_READ_LEN   44 /* bytes smap pre-reads: ETH_IP_UDP_LEN + pkt.align */
 
-#define barrier() __asm__ __volatile__("" ::: "memory")
+#define RXQ_LEN 4 /* replies waiting for the caller; more are dropped */
 
 static dhcp_bufs_t *g_b;
 static udp_socket_t *g_sock;
 static uint8_t g_mac[6];
-static uint32_t g_xid;
-static dhcp_reply_t g_reply;
-static volatile int g_have; /* 1: g_reply holds a reply the caller has not taken */
+static volatile uint32_t g_xid;
+static struct
+{
+    dhcp_reply_t r;
+    uint32_t xid; /* transaction the reply was parsed for */
+} g_q[RXQ_LEN];
+static unsigned int g_q_head, g_q_count;
 
 static uint32_t now_ms(void)
 {
@@ -56,17 +63,22 @@ static int dhcp_rx(udp_socket_t *socket, void *arg, const uint8_t *hdr, uint16_t
 {
     const udp_packet_t *p = (const udp_packet_t *)hdr;
     dhcp_reply_t r;
-    uint16_t ulen, n;
+    uint32_t xid = g_xid; /* a reply parsed for an older xid is dropped at pop */
+    uint16_t iplen, ulen, n;
+    int st;
 
     (void)socket;
     (void)arg;
 
-    if (g_b == NULL || g_have || hdr_len < PRE_READ_LEN)
+    if (g_b == NULL || hdr_len < PRE_READ_LEN)
         return -1;
     if (p->ip.hlen != 0x45 || ntohs(p->udp.port_src) != DHCP_SERVER_PORT)
         return -1;
+    /* The callback gets no frame length; bound the UDP length by the IP
+     * total length so a short frame with a large udp.len is not read past */
+    iplen = ntohs(p->ip.len);
     ulen = ntohs(p->udp.len);
-    if (ulen < 8 + DHCP_OPTS_OFF)
+    if (ulen < 8 + DHCP_OPTS_OFF || iplen < 20 + 8 || ulen > iplen - 20)
         return -1;
     n = ulen - 8;
     if (n > DHCP_MAX_MSG)
@@ -77,12 +89,38 @@ static int dhcp_rx(udp_socket_t *socket, void *arg, const uint8_t *hdr, uint16_t
     memcpy(&g_b->rx[2], &p->align, 2);
     smap_fifo_read(PRE_READ_LEN, &g_b->rx[4], (n - 2 + 3) & ~3u);
 
-    if (dhcp_parse(&g_b->rx[2], n, g_xid, g_mac, &r) != 0)
+    if (dhcp_parse(&g_b->rx[2], n, xid, g_mac, &r) != 0)
         return -1;
-    g_reply = r;
-    barrier();
-    g_have = 1;
+
+    CpuSuspendIntr(&st);
+    if (g_q_count < RXQ_LEN) {
+        unsigned int slot = (g_q_head + g_q_count) % RXQ_LEN;
+        g_q[slot].r = r;
+        g_q[slot].xid = xid;
+        g_q_count++;
+    }
+    CpuResumeIntr(st);
     return 0;
+}
+
+/* Take the oldest queued reply for the current transaction. */
+static int dhcp_pop(dhcp_reply_t *out)
+{
+    int st, ok = 0;
+
+    CpuSuspendIntr(&st);
+    while (g_q_count > 0) {
+        unsigned int slot = g_q_head;
+        g_q_head = (g_q_head + 1) % RXQ_LEN;
+        g_q_count--;
+        if (g_q[slot].xid == g_xid) {
+            *out = g_q[slot].r;
+            ok = 1;
+            break;
+        }
+    }
+    CpuResumeIntr(st);
+    return ok;
 }
 
 static void dhcp_send(uint8_t type, uint32_t req_ip, uint32_t server_id, uint32_t t0)
@@ -101,19 +139,20 @@ static void dhcp_send(uint8_t type, uint32_t req_ip, uint32_t server_id, uint32_
     udp_packet_send_ll(g_sock, &g_b->pkt, 2, &g_b->tx[4], (uint16_t)(n - 2));
 }
 
-/* Wait up to timeout_ms for a reply of type want (or a NAK when nak_ok). */
-static int dhcp_wait(uint8_t want, int nak_ok, uint32_t timeout_ms, dhcp_reply_t *out)
+/* Wait up to timeout_ms for a reply of type want (or a NAK when nak_ok).
+ * server != 0: ignore replies that name another server (RFC 2131 4.4.1:
+ * after SELECTING, only the chosen server's ACK/NAK counts). */
+static int dhcp_wait(uint8_t want, int nak_ok, uint32_t server, uint32_t timeout_ms,
+                     dhcp_reply_t *out)
 {
     uint32_t start = now_ms();
 
     for (;;) {
         /* Checked before the timeout so a reply that arrived during the
          * last sleep is taken instead of triggering another retransmit */
-        if (g_have) {
-            barrier();
-            *out = g_reply;
-            barrier();
-            g_have = 0;
+        if (dhcp_pop(out)) {
+            if (server != 0 && out->server_id != 0 && out->server_id != server)
+                continue;
             if (out->type == want || (nak_ok && out->type == DHCPNAK))
                 return out->type;
             continue; /* e.g. a second OFFER while waiting for the ACK */
@@ -126,8 +165,12 @@ static int dhcp_wait(uint8_t want, int nak_ok, uint32_t timeout_ms, dhcp_reply_t
 
 static void new_xid(void)
 {
+    int st;
+
+    CpuSuspendIntr(&st);
     g_xid = (g_xid * 1103515245u + 12345u) ^ now_ms();
-    g_have = 0;
+    g_q_count = 0;
+    CpuResumeIntr(st);
 }
 
 /* RFC 2131 4.1 suggests 4, 8, 16... s; a console waiting at boot wants
@@ -149,7 +192,7 @@ static int dhcp_run(uint32_t prev_ip, dhcp_reply_t *lease)
         for (i = 0; i < 2; i++) {
             int t;
             dhcp_send(DHCPREQUEST, prev_ip, 0, t0);
-            t = dhcp_wait(DHCPACK, 1, request_ms[i], &r);
+            t = dhcp_wait(DHCPACK, 1, 0, request_ms[i], &r);
             if (t == DHCPACK && r.yiaddr == prev_ip) {
                 *lease = r;
                 return 0;
@@ -166,7 +209,7 @@ static int dhcp_run(uint32_t prev_ip, dhcp_reply_t *lease)
         new_xid();
         for (i = 0; i < sizeof(discover_ms) / sizeof(discover_ms[0]); i++) {
             dhcp_send(DHCPDISCOVER, 0, 0, t0);
-            if (dhcp_wait(DHCPOFFER, 0, discover_ms[i], &offer) == DHCPOFFER) {
+            if (dhcp_wait(DHCPOFFER, 0, 0, discover_ms[i], &offer) == DHCPOFFER) {
                 got_offer = 1;
                 break;
             }
@@ -179,7 +222,7 @@ static int dhcp_run(uint32_t prev_ip, dhcp_reply_t *lease)
         for (i = 0; i < sizeof(request_ms) / sizeof(request_ms[0]); i++) {
             int t;
             dhcp_send(DHCPREQUEST, offer.yiaddr, offer.server_id, t0);
-            t = dhcp_wait(DHCPACK, 1, request_ms[i], &r);
+            t = dhcp_wait(DHCPACK, 1, offer.server_id, request_ms[i], &r);
             if (t == DHCPACK && r.yiaddr == offer.yiaddr) {
                 if (r.server_id == 0)
                     r.server_id = offer.server_id;
@@ -224,8 +267,7 @@ int dhcp_acquire(uint32_t prev_ip, dhcp_reply_t *lease)
         FreeSysMemory(b);
         return -1;
     }
-    g_have = 0;
-    barrier();
+    g_q_count = 0;
     g_b = b;
 
     ms_ip_set_ip(0);
@@ -257,6 +299,10 @@ int dhcp_acquire(uint32_t prev_ip, dhcp_reply_t *lease)
         print_ip("router ", r.router);
     print_ip("server ", r.server_id);
     M_PRINTF("dhcp: lease %u s (not renewed)\n", (unsigned)r.lease_s);
+    if (r.lease_s != 0 && r.lease_s < DHCP_SHORT_LEASE_S)
+        M_PRINTF("dhcp: WARNING: %u min lease is not renewed; for long sessions "
+                 "reserve this address on the DHCP server or use a static ip=\n",
+                 (unsigned)(r.lease_s / 60));
     if (lease)
         *lease = r;
     return 0;

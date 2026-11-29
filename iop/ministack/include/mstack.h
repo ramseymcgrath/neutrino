@@ -9,7 +9,8 @@
 const ms_netcfg_t *ms_get_netcfg(void);
 
 /* Import table — slot numbers match exports.tab */
-#define mstack_IMPORTS_start DECLARE_IMPORT_TABLE(mstack, 1, 0)
+/* 1.1: adds ms_get_netcfg (slot 7); importers of 1.1 refuse a 1.0 ministack */
+#define mstack_IMPORTS_start DECLARE_IMPORT_TABLE(mstack, 1, 1)
 #define mstack_IMPORTS_end   END_IMPORT_TABLE
 
 #define I_udp_bind            DECLARE_IMPORT(4, udp_bind)

@@ -373,10 +373,12 @@ static void ministack_use_ip(const char *addr)
 }
 
 /*
- * After the LE modules started: if ministack leased its address with DHCP,
- * give the in-game (EE) load that address, so it does not run DHCP again
- * after the IOP reboot. The lease is still valid: it was granted moments ago,
- * and the console keeps the address until the next IOP reboot anyway.
+ * After the LE modules started: give the in-game (EE) ministack load the
+ * address the LE one ended up with, so it does not run DHCP again after the
+ * IOP reboot. That is the lease when DHCP worked, else the fallback address:
+ * either way udpfs_ioman opened the game's files from it, and a second
+ * failing DHCP would only stall the game's IOP boot for another 15 s.
+ * The lease is not renewed (dhcp.h); ministack warns about short ones.
  */
 static void ministack_keep_le_lease(void)
 {
@@ -392,13 +394,16 @@ static void ministack_keep_le_lease(void)
         printf("ministack: no lease info (%d), in-game load runs DHCP\n", r);
         return;
     }
-    if (!(nc.flags & MS_NETCFG_DHCP))
-        return; // static address, or DHCP failed: leave the args as they are
+    if (nc.ip == 0)
+        return;
     snprintf(addr, sizeof(addr), "%u.%u.%u.%u",
              (unsigned)(nc.ip >> 24), (unsigned)(nc.ip >> 16) & 0xff,
              (unsigned)(nc.ip >> 8) & 0xff, (unsigned)nc.ip & 0xff);
-    printf("ministack: LE lease %s for %us\n", addr, (unsigned)nc.lease_s);
-    ministack_use_ip(addr);
+    if (nc.flags & MS_NETCFG_DHCP)
+        printf("ministack: LE lease %s for %us\n", addr, (unsigned)nc.lease_s);
+    else
+        printf("ministack: LE address %s (no lease)\n", addr);
+    ministack_use_ip(addr); // no-op unless the config asks for ip=dhcp
 }
 
 /*
