@@ -22,10 +22,20 @@ file = "smap.irx"
 env = ["LE", "EE"]
 [[module]]
 file = "ministack.irx"
-args = ["ip=dhcp"] # or a static address: ["ip=a.b.c.d"]
+# ip=dhcp, or a static address: ["ip=a.b.c.d"]. A static address that must
+# reach a server outside its subnet (udpfs server=) also needs the router:
+# ["ip=a.b.c.d", "mask=255.255.255.0", "gw=a.b.c.1"]. DHCP gets both itself.
+args = ["ip=dhcp"]
 env = ["LE", "EE"]
 [[module]]
 file = "udpfs_ioman.irx"
+# A server that broadcast cannot reach (another subnet, the internet): give
+# its address and, if it requires keys (udpfsd -keys), this PS2's key. The
+# same two arguments go on udpfs_fhi.irx below.
+#   server=a.b.c.d[:port]  port = the server's data port, default 62977
+#   key=<32 hex digits>    from "udpfsd -genkey", listed in the server's
+#                          keys file next to this network adapter's MAC
+#args = ["server=203.0.113.7", "key=000102030405060708090a0b0c0d0e0f"]
 env = ["LE"]
 [[module]]
 file = "udpfs_fhi.irx"
@@ -34,6 +44,7 @@ file = "udpfs_fhi.irx"
 #           IOP RAM: use the "-ra0" variant per title (see udpfs-ra0.toml).
 # mtu=<B>   max payload override (default: probed, 1408)
 # rlim=<s>  demand reads give up after s seconds (0 = never; writes never do)
+# server=, key=: as for udpfs_ioman.irx above; add them to this list too
 args = ["ra=768", "rlim=600"]
 env = ["EE"]
 

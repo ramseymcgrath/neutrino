@@ -125,6 +125,15 @@ static uint32_t rand32(void)
     return v ^ h_now(NULL);
 }
 
+static uint8_t g_auth_on, g_auth_key[CONN_AUTH_KEY_LEN], g_auth_mac[6];
+
+void hc_set_auth(const uint8_t key[CONN_AUTH_KEY_LEN], const uint8_t mac[6])
+{
+    memcpy(g_auth_key, key, CONN_AUTH_KEY_LEN);
+    memcpy(g_auth_mac, mac, 6);
+    g_auth_on = 1;
+}
+
 int hc_open(hostconn_t *h, uint32_t disc_ip, uint16_t disc_port, uint16_t hint, uint32_t timeout_ms)
 {
     conn_ops_t ops;
@@ -168,6 +177,8 @@ int hc_open(hostconn_t *h, uint32_t disc_ip, uint16_t disc_port, uint16_t hint, 
     ops.lock = h_lock;
     ops.unlock = h_unlock;
     conn_init(&h->c, &ops, rand32(), (uint8_t)rand32(), disc_ip, disc_port);
+    if (g_auth_on)
+        conn_set_auth(&h->c, g_auth_key, g_auth_mac);
     if (pthread_create(&h->thr, NULL, net_thread, h) != 0)
         return -1;
     conn_start(&h->c, hint);

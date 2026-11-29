@@ -2,6 +2,7 @@
 #include <irx.h>
 
 #include "main.h"
+#include "udpfs_core.h"
 
 #ifdef FEATURE_UDPFS_BD
 int udpfs_bd_init(void);
@@ -21,9 +22,7 @@ extern struct irx_export_table _exp_fhi __attribute__((section("data")));
 
 int _start(int argc, char *argv[])
 {
-#ifndef FEATURE_UDPFS_FHI
-    (void)argc; (void)argv;
-#endif
+    udpfs_core_parse_args(argc, argv); /* server= key= */
 
     /* Start udpfs as local IOP file system: "udpfs:" */
 #ifdef FEATURE_UDPFS_IOMAN

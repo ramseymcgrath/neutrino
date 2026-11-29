@@ -136,7 +136,8 @@ void print_usage()
     printf("  -dbc              Enable debug colors\n");
     printf("  -logo             Enable logo (adds rom0:PS2LOGO to arguments)\n");
     printf("  -qb               Quick-Boot directly into load environment\n");
-    printf("  -ip=<a.b.c.d>     Address for ministack when its config says ip=dhcp\n");
+    printf("  -ip=<a.b.c.d>[,mask=<a.b.c.d>][,gw=<a.b.c.d>]\n");
+    printf("                    Address for ministack when its config says ip=dhcp\n");
     printf("                    (a launcher passes on its own DHCP lease)\n");
     printf("\n");
     printf("  --b               Break, all following parameters are passed to the ELF\n");
@@ -383,8 +384,8 @@ static void ministack_use_ip(const char *addr)
 static void ministack_keep_le_lease(void)
 {
     ms_netcfg_t nc;
-    char addr[16];
-    int r;
+    char addr[64]; // "a.b.c.d,mask=a.b.c.d,gw=a.b.c.d"
+    int r, n;
 
     if (modlist_get_by_name(&drv.mod, "ministack.irx") == NULL ||
         modlist_get_by_name(&drv.mod, "udpfs_ioman.irx") == NULL)
@@ -396,13 +397,23 @@ static void ministack_keep_le_lease(void)
     }
     if (nc.ip == 0)
         return;
-    snprintf(addr, sizeof(addr), "%u.%u.%u.%u",
-             (unsigned)(nc.ip >> 24), (unsigned)(nc.ip >> 16) & 0xff,
-             (unsigned)(nc.ip >> 8) & 0xff, (unsigned)nc.ip & 0xff);
+    n = snprintf(addr, sizeof(addr), "%u.%u.%u.%u",
+                 (unsigned)(nc.ip >> 24), (unsigned)(nc.ip >> 16) & 0xff,
+                 (unsigned)(nc.ip >> 8) & 0xff, (unsigned)nc.ip & 0xff);
     if (nc.flags & MS_NETCFG_DHCP)
         printf("ministack: LE lease %s for %us\n", addr, (unsigned)nc.lease_s);
     else
         printf("ministack: LE address %s (no lease)\n", addr);
+    // The route too: without it the in-game load cannot reach a server
+    // outside the subnet (udpfs server=)
+    if (nc.mask != 0)
+        n += snprintf(&addr[n], sizeof(addr) - n, ",mask=%u.%u.%u.%u",
+                      (unsigned)(nc.mask >> 24), (unsigned)(nc.mask >> 16) & 0xff,
+                      (unsigned)(nc.mask >> 8) & 0xff, (unsigned)nc.mask & 0xff);
+    if (nc.router != 0)
+        snprintf(&addr[n], sizeof(addr) - n, ",gw=%u.%u.%u.%u",
+                 (unsigned)(nc.router >> 24), (unsigned)(nc.router >> 16) & 0xff,
+                 (unsigned)(nc.router >> 8) & 0xff, (unsigned)nc.router & 0xff);
     ministack_use_ip(addr); // no-op unless the config asks for ip=dhcp
 }
 

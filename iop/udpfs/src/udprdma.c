@@ -63,6 +63,11 @@ struct udprdma_socket
     uint32_t peer_ip;
     uint16_t peer_port;
     uint8_t have_peer_hdr;
+    /* udprdma_config: 0 = find the server by broadcast */
+    uint32_t server_ip;
+    uint16_t server_port;
+    uint8_t have_key;
+    uint8_t key[CONN_AUTH_KEY_LEN];
     tx_frame_t tx; /* network thread only */
 };
 
@@ -166,8 +171,16 @@ static int op_send(void *ctx, uint32_t ip, uint16_t port, const uint8_t *hdr, ui
         memcpy(&s->tx.pkt, &s->hdr_disc, sizeof(udp_packet_t));
     } else {
         if (!s->have_peer_hdr || ip != s->peer_ip || port != s->peer_port) {
-            /* New peer: resolve its MAC (ARP) once. Thread context. */
+            /* New peer: resolve its MAC (ARP) once. Thread context. For a
+             * server on another subnet ministack resolves the router. Not
+             * resolved (router not answering yet): send nothing and try
+             * again with the next packet, rather than cache a dead header. */
+            const uint8_t *m = s->hdr_peer.eth.addr_dst;
+            s->have_peer_hdr = 0;
+            memset(s->hdr_peer.eth.addr_dst, 0, 6);
             udp_packet_init(&s->hdr_peer, ip, port);
+            if ((m[0] | m[1] | m[2] | m[3] | m[4] | m[5]) == 0)
+                return -1;
             s->peer_ip = ip;
             s->peer_port = port;
             s->have_peer_hdr = 1;
@@ -295,6 +308,17 @@ udprdma_socket_t *udprdma_create(uint16_t port)
     return s;
 }
 
+void udprdma_config(udprdma_socket_t *s, uint32_t server_ip, uint16_t server_port, const uint8_t *key)
+{
+    if (s == NULL)
+        return;
+    s->server_ip = server_ip;
+    s->server_port = server_port ? server_port : W2_DATA_PORT;
+    s->have_key = key != NULL;
+    if (key != NULL)
+        memcpy(s->key, key, CONN_AUTH_KEY_LEN);
+}
+
 void udprdma_destroy(udprdma_socket_t *s)
 {
     if (s == NULL)
@@ -347,7 +371,19 @@ int udprdma_connect(udprdma_socket_t *s, uint16_t hint, uint32_t timeout_ms)
     ops.copy = op_copy;
     ops.lock = op_lock;
     ops.unlock = op_unlock;
-    conn_init(&s->c, &ops, id, (uint8_t)seed, 0xFFFFFFFF, W2_DISCOVERY_PORT);
+    if (s->server_ip != 0) {
+        /* The data port, not the discovery port: the server answers from
+         * its data port, and a NAT only lets back in what comes from the
+         * address and port we sent to. */
+        conn_init(&s->c, &ops, id, (uint8_t)seed, s->server_ip, s->server_port);
+        printf("udprdma: server %u.%u.%u.%u:%u%s\n", (unsigned)(s->server_ip >> 24),
+            (unsigned)((s->server_ip >> 16) & 0xFF), (unsigned)((s->server_ip >> 8) & 0xFF),
+            (unsigned)(s->server_ip & 0xFF), (unsigned)s->server_port, s->have_key ? ", signed" : "");
+    } else {
+        conn_init(&s->c, &ops, id, (uint8_t)seed, 0xFFFFFFFF, W2_DISCOVERY_PORT);
+    }
+    if (s->have_key)
+        conn_set_auth(&s->c, s->key, mac);
 
     if (s->net_tid <= 0) {
         thp.attr = TH_C;

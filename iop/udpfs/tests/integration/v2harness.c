@@ -20,6 +20,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 #include "hostconn.h"
+#include "netargs.h"
 #include "stats.h"
 
 #define MSG_OPEN_REQ     0x10
@@ -357,6 +358,19 @@ int main(int argc, char **argv)
                 return 2;
             ip = ntohl(a.s_addr);
             port = (uint16_t)p;
+        } else if (!strcmp(argv[i], "--key") && i + 2 < argc) {
+            /* --key <32 hex> <mac>: sign HELLOs (server started with -keys) */
+            uint8_t key[NA_KEY_LEN], mac[6];
+            unsigned m[6];
+            int k;
+            if (na_parse_key(argv[++i], key) != 0 ||
+                sscanf(argv[++i], "%x:%x:%x:%x:%x:%x", &m[0], &m[1], &m[2], &m[3], &m[4], &m[5]) != 6) {
+                fprintf(stderr, "bad --key <32 hex> <mac>\n");
+                return 2;
+            }
+            for (k = 0; k < 6; k++)
+                mac[k] = (uint8_t)m[k];
+            hc_set_auth(key, mac);
         } else if (!strcmp(argv[i], "--hint") && i + 1 < argc) {
             hint = (uint16_t)atoi(argv[++i]);
         } else if (!strcmp(argv[i], "--depth") && i + 1 < argc) {

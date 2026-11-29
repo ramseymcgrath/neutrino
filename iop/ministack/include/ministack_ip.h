@@ -70,6 +70,12 @@ void ms_ip_set_ip(uint32_t ip);
  */
 uint32_t ms_ip_get_ip(void);
 
+/**
+ * Set the subnet mask and router. Destinations outside ip/mask are sent to
+ * the router. mask or gw 0 = no routing (every destination is on-link).
+ */
+void ms_ip_set_route(uint32_t mask, uint32_t gw);
+
 
 int handle_rx_ipv4(const uint8_t *hdr, uint16_t hdr_len);
 

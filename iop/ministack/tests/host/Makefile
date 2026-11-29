@@ -5,10 +5,11 @@ INC     := ../../include
 CC      ?= cc
 CFLAGS  := -Wall -Wextra -Werror -std=c99 -O2 -g -I$(INC) -I../../../udpfs/tests/host
 ASAN    := -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer
-TESTS   := test_dhcp test_dhcp_client
+TESTS   := test_dhcp test_dhcp_client test_ip_route
 OUT     := build
 
 test_dhcp_SRCS := test_dhcp.c $(SRC)/dhcp_proto.c
+test_ip_route_SRCS := test_ip_route.c
 # dhcp.c against faked IOP/ministack calls: stubs/ shadows the IOP headers
 test_dhcp_client_SRCS := test_dhcp_client.c $(SRC)/dhcp.c $(SRC)/dhcp_proto.c
 $(OUT)/plain/test_dhcp_client $(OUT)/asan/test_dhcp_client: CFLAGS := -Istubs $(CFLAGS)

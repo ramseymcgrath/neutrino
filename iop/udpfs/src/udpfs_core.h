@@ -16,6 +16,16 @@
 /* mtu= override for the connect probe (call before udpfs_core_init). */
 void udpfs_core_set_payload_hint(uint16_t hint);
 
+/*
+ * Module arguments common to every udpfs variant (call before
+ * udpfs_core_init); others are ignored:
+ *   server=a.b.c.d[:port]  the server's address, for one that broadcast
+ *                          cannot reach (another subnet, the internet).
+ *                          port = its data port, default 62977.
+ *   key=<32 hex digits>    key shared with the server, to sign in with
+ */
+void udpfs_core_parse_args(int argc, char *argv[]);
+
 int udpfs_core_init(void);
 
 /* Cleanup core UDPFS */

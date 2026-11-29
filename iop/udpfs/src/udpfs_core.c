@@ -17,6 +17,7 @@
 #include "udpfs_core.h"
 #include "udpfs_packet.h"
 #include "udprdma.h"
+#include "v2/netargs.h"
 #include "main.h"
 
 /*
@@ -133,6 +134,26 @@ void udpfs_core_set_payload_hint(uint16_t hint)
     g_payload_hint = hint;
 }
 
+static uint32_t g_server_ip;   /* server= module arg (0 = broadcast) */
+static uint16_t g_server_port; /* 0 = default data port */
+static uint8_t g_key[NA_KEY_LEN], g_have_key; /* key= module arg */
+
+void udpfs_core_parse_args(int argc, char *argv[])
+{
+    int i;
+    for (i = 1; i < argc; i++) {
+        const char *v;
+        if (na_arg_is(argv[i], "server=", &v)) {
+            if (na_parse_server(v, &g_server_ip, &g_server_port) != 0)
+                printf("UDPFS: bad %s, finding the server by broadcast\n", argv[i]);
+        } else if (na_arg_is(argv[i], "key=", &v)) {
+            g_have_key = na_parse_key(v, g_key) == 0;
+            if (!g_have_key) /* the key itself is never printed */
+                printf("UDPFS: bad key= (want %d hex digits), not signing\n", 2 * NA_KEY_LEN);
+        }
+    }
+}
+
 int udpfs_core_init(void)
 {
     int ret;
@@ -158,6 +179,7 @@ int udpfs_core_init(void)
         M_DEBUG("UDPFS: failed to create socket\n");
         return -1;
     }
+    udprdma_config(g_socket, g_server_ip, g_server_port, g_have_key ? g_key : NULL);
     ret = udprdma_connect(g_socket, g_payload_hint, CONNECT_TIMEOUT_MS);
     if (ret != UDPRDMA_OK) {
         M_DEBUG("UDPFS: server not found\n");

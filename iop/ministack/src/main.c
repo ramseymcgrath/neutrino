@@ -56,6 +56,11 @@ static uint32_t parse_ip(const char *sIP)
  *   dhcp_prev=a.b.c.d   with DHCP: confirm this earlier lease first
  *                       (INIT-REBOOT), so a reload keeps the same address
  *   dhcp_fallback=a.b.c.d  with DHCP: address to use when no lease is had
+ *   mask=a.b.c.d        with a static ip=: subnet mask (default 255.255.255.0
+ *                       when gw= is given)
+ *   gw=a.b.c.d          with a static ip=: router for destinations outside
+ *                       the subnet. Without it nothing is routed.
+ *                       DHCP takes both from the lease instead.
  * Without ip=, or if DHCP fails without dhcp_fallback=, ministack uses its
  * built-in default address.
  */
@@ -63,7 +68,7 @@ int _start(int argc, char *argv[])
 {
     int i;
     int use_dhcp = 0;
-    uint32_t prev_ip = 0, fallback_ip = 0;
+    uint32_t prev_ip = 0, fallback_ip = 0, mask = 0, gw = 0;
 
     /* Register RX callback with the smap driver, pre-reading 44 bytes (ETH+IP+UDP + app hdr) */
     smap_register_rx_callback(handle_rx_eth, 44);
@@ -89,6 +94,10 @@ int _start(int argc, char *argv[])
             prev_ip = parse_ip(&argv[i][10]);
         } else if (!strncmp(argv[i], "dhcp_fallback=", 14)) {
             fallback_ip = parse_ip(&argv[i][14]);
+        } else if (!strncmp(argv[i], "mask=", 5)) {
+            mask = parse_ip(&argv[i][5]);
+        } else if (!strncmp(argv[i], "gw=", 3)) {
+            gw = parse_ip(&argv[i][3]);
         }
     }
 
@@ -96,8 +105,8 @@ int _start(int argc, char *argv[])
     if (use_dhcp) {
         dhcp_reply_t lease;
         if (dhcp_acquire(prev_ip, &lease) == 0) {
-            g_netcfg.mask    = lease.mask;
-            g_netcfg.router  = lease.router;
+            mask = lease.mask;
+            gw   = lease.router;
             g_netcfg.server  = lease.server_id;
             g_netcfg.lease_s = lease.lease_s;
             g_netcfg.flags   = MS_NETCFG_DHCP;
@@ -108,7 +117,12 @@ int _start(int argc, char *argv[])
             M_PRINTF("dhcp failed, using the default address\n");
         }
     }
-    g_netcfg.ip = ms_ip_get_ip();
+    if (gw != 0 && mask == 0)
+        mask = IP_ADDR(255, 255, 255, 0);
+    ms_ip_set_route(mask, gw);
+    g_netcfg.ip     = ms_ip_get_ip();
+    g_netcfg.mask   = mask;
+    g_netcfg.router = gw;
 
     udptty_init();
 

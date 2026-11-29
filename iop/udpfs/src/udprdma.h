@@ -42,8 +42,20 @@ udprdma_socket_t *udprdma_create(uint16_t port);
 void udprdma_destroy(udprdma_socket_t *s);
 
 /*
+ * Optional, before udprdma_connect:
+ *   server_ip    the server's address (host byte order), for one that
+ *                broadcast cannot reach (another subnet, the internet);
+ *                0 = find it by broadcast
+ *   server_port  its data port; 0 = 62977
+ *   key          CONN_AUTH_KEY_LEN bytes shared with the server, to sign
+ *                HELLOs with; NULL = unsigned
+ */
+void udprdma_config(udprdma_socket_t *s, uint32_t server_ip, uint16_t server_port, const uint8_t *key);
+
+/*
  * Draw the session id, probe the payload (1408/1280/1152, or only
- * max_payload_hint if non-zero) with HELLOs to broadcast:62976 and block
+ * max_payload_hint if non-zero) with HELLOs to broadcast:62976 (or to the
+ * server set with udprdma_config) and block
  * until the server answers or timeout_ms passes (0 = no limit). While
  * waiting it logs "udprdma: waiting for server" every 10 s.
  */

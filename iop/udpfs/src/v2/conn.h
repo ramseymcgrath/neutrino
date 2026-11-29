@@ -28,6 +28,7 @@
 #include "wire2.h"
 #include "rxmap.h"
 #include "rto.h"
+#include "hmac_sha256.h"
 
 #ifndef CONN_SLOTS
 #define CONN_SLOTS 16 /* request slots (posted + zombie); wake bits 8..8+N-1 (Task 11: 8 -> 16) */
@@ -55,6 +56,7 @@
 #define CONN_UPPROBE_WAIT_MIN_US 300000u /* answer wait: max(this, 3 x SRTT), */
 #define CONN_UPPROBE_WAIT_MAX_US 1000000u /* capped at this */
 #define CONN_MAX_WAIT_US 1000000u      /* conn_poll never asks to sleep longer */
+#define CONN_AUTH_KEY_LEN 16
 
 /* Results. */
 #define CONN_OK        0
@@ -83,7 +85,7 @@ typedef struct
     void *ctx;
     /* Send one datagram to ip:port: hdr[0..hdr_len) then data_len bytes of
      * data. data == NULL with data_len > 0 means data_len zero bytes
-     * (HELLO padding). hdr_len is 22 (HELLO), 16 (ACK) or 14 + 4k (DATA). */
+     * (HELLO padding). hdr_len is 22 (HELLO; 46 when signed), 16 (ACK) or 14 + 4k (DATA). */
     int (*send)(void *ctx, uint32_t ip, uint16_t port, const uint8_t *hdr, uint32_t hdr_len,
                 const void *data, uint32_t data_len);
     uint32_t (*now_us)(void *ctx); /* monotonic, wraps at 2^32 */
@@ -208,15 +210,31 @@ typedef struct
     uint32_t mut_cancel_id; /* ... until its reply is discarded or a reset */
     uint32_t session_gen; /* bumped on session loss (handles invalid) */
 
+    /* HELLO authentication (conn_set_auth); network thread only */
+    uint8_t auth_on;
+    uint8_t auth_key[CONN_AUTH_KEY_LEN];
+    uint8_t auth_id[W2_AUTH_ID_LEN];
+    hs_work_t auth_work;
+
     uint32_t pending_wake;
     uint8_t txhdr[W2_DATA_HDR_LEN + CONN_MAX_HDR + 8];
     conn_stats_t st;
 } conn_t;
 
 /* session_id: >= 32 random bits per boot (R14a). epoch0: random. The
- * discovery address receives HELLOs (IOP: broadcast:62976). */
+ * discovery address receives HELLOs: broadcast:62976 on a LAN, or the
+ * server's own address and data port (62977) when it is configured. */
 void conn_init(conn_t *c, const conn_ops_t *ops, uint32_t session_id, uint8_t epoch0,
                uint32_t disc_ip, uint16_t disc_port);
+
+/*
+ * Sign every HELLO with a key shared with the server (wire2.h, auth block).
+ * dev_id is the adapter's MAC: the server looks the key up by it, so a key
+ * only works from the device it was issued to. Call after conn_init and
+ * before conn_start. Without it HELLOs are unsigned, which a server that
+ * requires keys ignores.
+ */
+void conn_set_auth(conn_t *c, const uint8_t key[CONN_AUTH_KEY_LEN], const uint8_t mac[6]);
 
 /* Start probing: 1408, 1280, 1152, or only max_payload_hint if non-zero. */
 void conn_start(conn_t *c, uint16_t max_payload_hint);

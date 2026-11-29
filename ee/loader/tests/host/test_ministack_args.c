@@ -81,6 +81,37 @@ static void test_bad_addr_and_overflow(void)
     CHECK(ministack_args_set_ip(in, len, "255.255.255.255", out, sizeof(out)) > 0);
 }
 
+static void test_lease_route_passed_on(void)
+{
+    char in[256], out[256];
+    const char *a[] = {"ip=dhcp", "dhcp_fallback=10.0.0.9", "mask=255.0.0.0", "gw=10.9.9.9", NULL};
+    const char *w[] = {"ip=192.168.3.50", "mask=255.255.255.0", "gw=192.168.3.1", "dhcp_fallback=10.0.0.9", NULL};
+    const char *w2[] = {"ip=192.168.3.50", "gw=192.168.3.1", "dhcp_fallback=10.0.0.9", NULL};
+    const char *w3[] = {"ip=192.168.3.50", "dhcp_fallback=10.0.0.9", NULL};
+    int len = mk(in, a);
+
+    CHECK(same(out, ministack_args_set_ip(in, len, "192.168.3.50,mask=255.255.255.0,gw=192.168.3.1", out, sizeof(out)), w));
+    CHECK(same(out, ministack_args_set_ip(in, len, "192.168.3.50,gw=192.168.3.1", out, sizeof(out)), w2));
+    /* the config's own mask=/gw= never survive: they belonged to no lease */
+    CHECK(same(out, ministack_args_set_ip(in, len, "192.168.3.50", out, sizeof(out)), w3));
+    /* longest possible spec fits */
+    CHECK(ministack_args_set_ip(in, len, "255.255.255.255,mask=255.255.255.255,gw=255.255.255.255", out, sizeof(out)) > 0);
+}
+
+static void test_bad_spec(void)
+{
+    char in[256], out[256];
+    const char *a[] = {"ip=dhcp", NULL};
+    int len = mk(in, a);
+
+    CHECK_EQ(ministack_args_set_ip(in, len, ",gw=10.0.0.1", out, sizeof(out)), -1);
+    CHECK_EQ(ministack_args_set_ip(in, len, "10.0.0.5,ip=dhcp", out, sizeof(out)), -1);
+    CHECK_EQ(ministack_args_set_ip(in, len, "10.0.0.5,dhcp_fallback=1.2.3.4", out, sizeof(out)), -1);
+    CHECK_EQ(ministack_args_set_ip(in, len, "10.0.0.5,", out, sizeof(out)), -1);
+    CHECK_EQ(ministack_args_set_ip(in, len, "1234567890.1234567,gw=10.0.0.1", out, sizeof(out)), -1);
+    CHECK_EQ(ministack_args_set_ip(in, len, "255.255.255.255,mask=255.255.255.255,gw=255.255.255.2550", out, sizeof(out)), -1);
+}
+
 int main(void)
 {
     RUN(test_replaces_dhcp);
@@ -89,5 +120,7 @@ int main(void)
     RUN(test_last_ip_wins);
     RUN(test_static_left_alone);
     RUN(test_bad_addr_and_overflow);
+    RUN(test_lease_route_passed_on);
+    RUN(test_bad_spec);
     return DONE("test_ministack_args");
 }

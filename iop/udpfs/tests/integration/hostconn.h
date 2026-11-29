@@ -35,6 +35,8 @@ typedef struct
 /* Bind a UDP socket, start the network thread and probe the server at
  * disc_ip:disc_port (host order); timeout_ms 0 waits without limit, as
  * udpfs_fhi does (logs every 10 s). 0 on success. */
+/* Before hc_open: sign HELLOs with key as device mac (a server with -keys). */
+void hc_set_auth(const uint8_t key[CONN_AUTH_KEY_LEN], const uint8_t mac[6]);
 int hc_open(hostconn_t *h, uint32_t disc_ip, uint16_t disc_port, uint16_t hint, uint32_t timeout_ms);
 void hc_close(hostconn_t *h);
 

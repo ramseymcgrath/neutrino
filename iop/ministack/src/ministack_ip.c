@@ -1,12 +1,15 @@
 #include "ministack_ip.h"
 #include "ministack_arp.h"
 #include "ministack_udp.h"
+#include "ip_route.h"
 #include "smap.h"
 
 #include <stdio.h>
 
 
 uint32_t ip_addr = IP_ADDR(192, 168, 1, 10);
+static uint32_t ip_mask = 0; /* 0 = no route: all destinations on-link */
+static uint32_t ip_gw   = 0;
 
 
 void ip_packet_init(ip_packet_t *pkt, uint32_t ip_dest)
@@ -21,7 +24,15 @@ void ip_packet_init(ip_packet_t *pkt, uint32_t ip_dest)
         pkt->eth.addr_dst[4] = 0xff;
         pkt->eth.addr_dst[5] = 0xff;
     } else {
-        arp_resolve(ip_dest, pkt->eth.addr_dst);
+        /* Off-subnet destinations go to the router's MAC. Unresolved: the
+         * destination MAC stays all zero, which callers can test. */
+        pkt->eth.addr_dst[0] = 0;
+        pkt->eth.addr_dst[1] = 0;
+        pkt->eth.addr_dst[2] = 0;
+        pkt->eth.addr_dst[3] = 0;
+        pkt->eth.addr_dst[4] = 0;
+        pkt->eth.addr_dst[5] = 0;
+        arp_resolve(ip_next_hop(ip_dest, ip_addr, ip_mask, ip_gw), pkt->eth.addr_dst);
     }
 
     // IP
@@ -88,4 +99,10 @@ void ms_ip_set_ip(uint32_t ip)
 uint32_t ms_ip_get_ip(void)
 {
     return ip_addr;
+}
+
+void ms_ip_set_route(uint32_t mask, uint32_t gw)
+{
+    ip_mask = mask;
+    ip_gw   = gw;
 }

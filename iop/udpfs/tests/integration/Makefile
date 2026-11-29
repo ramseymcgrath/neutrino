@@ -8,10 +8,10 @@ BUILD   ?= build
 CC      ?= cc
 CFLAGS  := -Wall -Wextra -Werror -std=c99 -O2 -g -I$(SRC) -pthread
 ASAN    := -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer
-SRCS    := v2harness.c hostconn.c $(SRC)/conn.c $(SRC)/wire2.c $(SRC)/rxmap.c $(SRC)/rto.c $(SRC)/stats.c
+SRCS    := v2harness.c hostconn.c $(SRC)/netargs.c $(SRC)/conn.c $(SRC)/hmac_sha256.c $(SRC)/wire2.c $(SRC)/rxmap.c $(SRC)/rto.c $(SRC)/stats.c
 DEPS    := $(SRCS) hostconn.h $(wildcard $(SRC)/*.h)
 # Task 11: the fhi read path (rapath + ra) over the same host glue
-FSRCS   := fhiharness.c hostconn.c $(SRC)/rapath.c $(SRC)/ra.c $(SRC)/conn.c $(SRC)/wire2.c $(SRC)/rxmap.c $(SRC)/rto.c
+FSRCS   := fhiharness.c hostconn.c $(SRC)/rapath.c $(SRC)/ra.c $(SRC)/conn.c $(SRC)/hmac_sha256.c $(SRC)/wire2.c $(SRC)/rxmap.c $(SRC)/rto.c
 FDEPS   := $(FSRCS) hostconn.h $(wildcard $(SRC)/*.h)
 
 .PHONY: all clean

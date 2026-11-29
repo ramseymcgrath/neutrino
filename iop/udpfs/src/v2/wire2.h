@@ -24,6 +24,16 @@
 #define W2_FLAG_FIRST 2 /* DATA: first packet; carries the app header */
 
 #define W2_HELLO_FLAG_RESUMED 1 /* HELLO_ACK flags bit0 */
+#define W2_HELLO_FLAG_AUTH    2 /* HELLO flags bit1: the padding starts with an auth block */
+
+/* Auth block, the first W2_AUTH_LEN bytes of a HELLO's padding:
+ *   device id (8 bytes: the adapter's MAC, then two zero bytes)
+ *   tag (16 bytes: HMAC-SHA-256(key, 22-byte HELLO header || device id),
+ *        truncated)
+ * The key is shared with the server, which looks it up by device id. */
+#define W2_AUTH_ID_LEN  8
+#define W2_AUTH_TAG_LEN 16
+#define W2_AUTH_LEN     (W2_AUTH_ID_LEN + W2_AUTH_TAG_LEN)
 
 #define W2_BASE_LEN      2
 #define W2_HELLO_LEN     22 /* incl. base, excl. pad_len zero bytes */

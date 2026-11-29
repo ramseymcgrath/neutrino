@@ -229,6 +229,14 @@ void conn_init(conn_t *c, const conn_ops_t *ops, uint32_t session_id, uint8_t ep
     c->peer_rwnd = W2_MAX_WINDOW;
 }
 
+void conn_set_auth(conn_t *c, const uint8_t key[CONN_AUTH_KEY_LEN], const uint8_t mac[6])
+{
+    memcpy(c->auth_key, key, CONN_AUTH_KEY_LEN);
+    memset(c->auth_id, 0, sizeof(c->auth_id));
+    memcpy(c->auth_id, mac, 6);
+    c->auth_on = 1;
+}
+
 void conn_start(conn_t *c, uint16_t hint)
 {
     uint32_t now = c->ops.now_us(c->ops.ctx);
@@ -650,6 +658,28 @@ static void build_ack(conn_t *c, uint16_t trig, uint16_t cum, uint32_t lo, uint3
     c->st.acks_tx++;
 }
 
+/* Encode HELLO h into txhdr. With a key: flag it and put the auth block
+ * (device id, tag) at the start of the padding. Any P we probe leaves room:
+ * the padding is P - 8 bytes and P >= 64. */
+static void hello_build(conn_t *c, w2_hello_t *h, txd_t *t)
+{
+    uint8_t mac[HS_DIGEST_LEN];
+
+    t->data = NULL;
+    if (!c->auth_on || h->pad_len < W2_AUTH_LEN) {
+        t->hlen = (uint32_t)w2_hello_encode(c->txhdr, h);
+        t->dlen = h->pad_len;
+        return;
+    }
+    h->flags |= W2_HELLO_FLAG_AUTH;
+    w2_hello_encode(c->txhdr, h);
+    memcpy(c->txhdr + W2_HELLO_LEN, c->auth_id, W2_AUTH_ID_LEN);
+    hs_hmac(&c->auth_work, c->auth_key, CONN_AUTH_KEY_LEN, c->txhdr, W2_HELLO_LEN + W2_AUTH_ID_LEN, mac);
+    memcpy(c->txhdr + W2_HELLO_LEN + W2_AUTH_ID_LEN, mac, W2_AUTH_TAG_LEN);
+    t->hlen = W2_HELLO_LEN + W2_AUTH_LEN;
+    t->dlen = h->pad_len - W2_AUTH_LEN;
+}
+
 static void build_data(conn_t *c, uint16_t seq, const conn_txpkt_t *p, txd_t *t)
 {
     const conn_slot_t *s = &c->slots[p->slot];
@@ -761,9 +791,7 @@ static int next_tx(conn_t *c, uint32_t now, txd_t *t)
             h.server_window = 0;
             h.epoch = c->hello_epoch;
             h.pad_len = (uint32_t)p - 8; /* UDP payload = 14 + P */
-            t->hlen = (uint32_t)w2_hello_encode(c->txhdr, &h);
-            t->data = NULL;
-            t->dlen = h.pad_len;
+            hello_build(c, &h, t);
             c->st.hellos_tx++;
             if (c->have_peer && c->hello_peer_done == 0) {
                 /* Unicast to the data socket first. The discovery copy (for a
@@ -797,9 +825,7 @@ static int next_tx(conn_t *c, uint32_t now, txd_t *t)
         h.server_window = 0;
         h.epoch = c->up_epoch;
         h.pad_len = (uint32_t)c->ceil_p - 8; /* UDP payload = 14 + P */
-        t->hlen = (uint32_t)w2_hello_encode(c->txhdr, &h);
-        t->data = NULL;
-        t->dlen = h.pad_len;
+        hello_build(c, &h, t);
         t->ip = c->peer_ip;
         t->port = c->peer_port;
         c->st.hellos_tx++;
