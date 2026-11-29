@@ -32,8 +32,8 @@
 typedef struct
 {
     udp_packet_t pkt;
-    uint8_t tx[2 + DHCP_MIN_MSG + 2];
-    uint8_t rx[2 + DHCP_MAX_MSG + 4];
+    uint8_t tx[2 + DHCP_MIN_MSG + 2] MS_XFER_BUF;
+    uint8_t rx[2 + DHCP_MAX_MSG + 4] MS_XFER_BUF;
     struct
     {
         dhcp_reply_t r;
@@ -44,6 +44,8 @@ typedef struct
     volatile uint32_t xid;
     uint8_t mac[6];
 } dhcp_state_t;
+MS_XFER_CHECK(dhcp_state_t, tx);
+MS_XFER_CHECK(dhcp_state_t, rx);
 
 static dhcp_state_t *g_s; /* non-NULL while an exchange runs */
 

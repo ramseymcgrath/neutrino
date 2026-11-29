@@ -29,14 +29,16 @@
 typedef struct
 {
     udp_packet_t pkt;
-    uint8_t tx[2 + DNS_MAX_QUERY + 2];
-    uint8_t rx[2 + DNS_MAX_MSG + 4];
+    uint8_t tx[2 + DNS_MAX_QUERY + 2] MS_XFER_BUF;
+    uint8_t rx[2 + DNS_MAX_MSG + 4] MS_XFER_BUF;
     const char *name;
     uint32_t ip;
     volatile int result; /* DNS_NOT_OURS until a reply is parsed */
     volatile int in_rx;  /* dns_rx is using this */
     uint16_t id;
 } dns_bufs_t;
+MS_XFER_CHECK(dns_bufs_t, tx);
+MS_XFER_CHECK(dns_bufs_t, rx);
 
 /* Retransmit after these; 10 s in all */
 static const uint16_t wait_ms[] = {1000, 2000, 3000, 4000};

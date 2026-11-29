@@ -18,6 +18,13 @@
 
 #define MS_XFER_PRE_READ 44 /* bytes smap pre-reads: ETH+IP+UDP + pkt.align */
 
+/* For the tx/rx message buffers: msg + 2 must be 4-byte aligned, so each
+ * buffer starts on a 4-byte boundary (whatever the sizes before it). The
+ * IOP faults on a misaligned 32-bit store, and the host tests cannot see it. */
+#define MS_XFER_BUF __attribute__((aligned(4)))
+#define MS_XFER_CHECK(type, field) \
+    _Static_assert(__builtin_offsetof(type, field) % 4 == 0, #type "." #field " must be 4-byte aligned")
+
 /* Milliseconds since boot (wraps; compare differences only) */
 uint32_t ms_now_ms(void);
 
