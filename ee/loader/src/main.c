@@ -24,6 +24,8 @@ _off64_t lseek64 (int __filedes, _off64_t __offset, int __whence); // should be 
 // Neutrino IOP modules
 #include "../../../common/include/cdvdman_config.h"
 #include "../../../common/include/fakemod_config.h"
+#include "../../../common/include/ministack_netcfg.h"
+#include "ministack_args.h"
 #include "../../../common/include/fhi.h"
 
 // Neutrino EE loader
@@ -134,6 +136,8 @@ void print_usage()
     printf("  -dbc              Enable debug colors\n");
     printf("  -logo             Enable logo (adds rom0:PS2LOGO to arguments)\n");
     printf("  -qb               Quick-Boot directly into load environment\n");
+    printf("  -ip=<a.b.c.d>     Address for ministack when its config says ip=dhcp\n");
+    printf("                    (a launcher passes on its own DHCP lease)\n");
     printf("\n");
     printf("  --b               Break, all following parameters are passed to the ELF\n");
     printf("\n");
@@ -194,6 +198,8 @@ static int parse_cmdline_args(int argc, char *argv[], int *out_iELFArgcStart)
             sys.bLogo = 1;
         else if (!strncmp(argv[i], "-qb", 3))
             sys.bQuickBoot = 1;
+        else if (!strncmp(argv[i], "-ip=", 4))
+            sys.sIP = &argv[i][4];
         else if (!strncmp(argv[i], "--b", 3)) {
             *out_iELFArgcStart = i + 1;
             break;
@@ -335,6 +341,64 @@ static int setup_dvd_iso(const char *path, off_t *out_iso_size,
         return -1;
 
     return 0;
+}
+
+/*
+ * Make ministack use a fixed address instead of DHCP: its ip=dhcp argument
+ * (or no ip= at all, which also means DHCP) becomes ip=<addr>, and any
+ * dhcp_prev= is dropped. A static ip= from the config is left alone.
+ * The args buffer is shared by the LE and EE loads of the module.
+ */
+static void ministack_use_ip(const char *addr)
+{
+    struct SModule *m = modlist_get_by_name(&drv.mod, "ministack.irx");
+    char out[256]; // config.c allocates module args with 256 bytes
+    int n;
+
+    if (m == NULL)
+        return;
+    n = ministack_args_set_ip(m->args, m->arg_len, addr, out, sizeof(out));
+    if (n == 0)
+        return; // static address configured
+    if (n < 0) {
+        printf("ministack: cannot use ip=%s, keeping DHCP\n", addr);
+        return;
+    }
+
+    if (m->args == NULL)
+        m->args = malloc(256); // like config.c: never freed
+    memcpy(m->args, out, n);
+    m->arg_len = n;
+    printf("ministack: using ip=%s (no DHCP)\n", addr);
+}
+
+/*
+ * After the LE modules started: if ministack leased its address with DHCP,
+ * give the in-game (EE) load that address, so it does not run DHCP again
+ * after the IOP reboot. The lease is still valid: it was granted moments ago,
+ * and the console keeps the address until the next IOP reboot anyway.
+ */
+static void ministack_keep_le_lease(void)
+{
+    ms_netcfg_t nc;
+    char addr[16];
+    int r;
+
+    if (modlist_get_by_name(&drv.mod, "ministack.irx") == NULL ||
+        modlist_get_by_name(&drv.mod, "udpfs_ioman.irx") == NULL)
+        return;
+    r = fileXioDevctl("udpfs:", UDPFS_DEVCTL_GET_NETCFG, NULL, 0, &nc, sizeof(nc));
+    if (r < 0) {
+        printf("ministack: no lease info (%d), in-game load runs DHCP\n", r);
+        return;
+    }
+    if (!(nc.flags & MS_NETCFG_DHCP))
+        return; // static address, or DHCP failed: leave the args as they are
+    snprintf(addr, sizeof(addr), "%u.%u.%u.%u",
+             (unsigned)(nc.ip >> 24), (unsigned)(nc.ip >> 16) & 0xff,
+             (unsigned)(nc.ip >> 8) & 0xff, (unsigned)nc.ip & 0xff);
+    printf("ministack: LE lease %s for %us\n", addr, (unsigned)nc.lease_s);
+    ministack_use_ip(addr);
 }
 
 /*
@@ -702,6 +766,12 @@ int main(int argc, char *argv[])
     }
 
     /*
+     * A launcher that already leased an address passes it with -ip=
+     */
+    if (sys.sIP != NULL)
+        ministack_use_ip(sys.sIP);
+
+    /*
      * Load all needed files before rebooting the IOP
      */
     mod_ee_core.sFileName = sys.eecore_elf;
@@ -751,8 +821,10 @@ int main(int argc, char *argv[])
                     return -1;
             }
         }
-        if (modlist_get_by_name(&drv.mod, "fileXio.irx") != NULL)
+        if (modlist_get_by_name(&drv.mod, "fileXio.irx") != NULL) {
             fileXioInit();
+            ministack_keep_le_lease();
+        }
     }
 
     // Load EE_CORE settings

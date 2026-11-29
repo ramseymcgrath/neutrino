@@ -2,6 +2,9 @@ mstack_IMPORTS_start
 I_udp_bind
 I_udp_packet_init
 I_udp_packet_send_ll
+#ifdef FEATURE_UDPFS_IOMAN
+I_ms_get_netcfg
+#endif
 mstack_IMPORTS_end
 
 smap_IMPORTS_start

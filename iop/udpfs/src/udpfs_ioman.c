@@ -13,6 +13,7 @@
 
 #include "main.h"
 #include "udpfs_core.h"
+#include <mstack.h> /* ms_get_netcfg */
 
 
 #define UDPFS_MAX_HANDLES 8
@@ -325,6 +326,13 @@ static int udpfs_umount(iomanX_iop_file_t *f, const char *fsname)
 
 static int udpfs_devctl(iomanX_iop_file_t *f, const char *name, int cmd, void *arg, unsigned int arglen, void *buf, unsigned int buflen)
 {
+    if (cmd == UDPFS_DEVCTL_GET_NETCFG) {
+        /* ministack's address and lease, so the EE can reuse the lease */
+        if (buf == NULL || buflen < sizeof(ms_netcfg_t))
+            return -EINVAL;
+        memcpy(buf, ms_get_netcfg(), sizeof(ms_netcfg_t));
+        return 0;
+    }
     return -EIO;
 }
 

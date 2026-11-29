@@ -9,10 +9,19 @@
 #include "ministack_ip.h"
 #include "udptty.h"
 #include "dhcp.h"
+#include "ministack_netcfg.h"
 
 IRX_ID(MODNAME, 0x1, 0x0);
 
 extern struct irx_export_table _exp_mstack;
+
+static ms_netcfg_t g_netcfg;
+
+/* Exported: how we got our address (see ministack_netcfg.h) */
+const ms_netcfg_t *ms_get_netcfg(void)
+{
+    return &g_netcfg;
+}
 
 static uint32_t parse_ip(const char *sIP)
 {
@@ -80,8 +89,19 @@ int _start(int argc, char *argv[])
     }
 
     /* Before udptty_init: it builds its packet header with our address */
-    if (use_dhcp && dhcp_acquire(prev_ip, NULL) != 0)
-        M_PRINTF("dhcp failed, using the default address\n");
+    if (use_dhcp) {
+        dhcp_reply_t lease;
+        if (dhcp_acquire(prev_ip, &lease) == 0) {
+            g_netcfg.mask    = lease.mask;
+            g_netcfg.router  = lease.router;
+            g_netcfg.server  = lease.server_id;
+            g_netcfg.lease_s = lease.lease_s;
+            g_netcfg.flags   = MS_NETCFG_DHCP;
+        } else {
+            M_PRINTF("dhcp failed, using the default address\n");
+        }
+    }
+    g_netcfg.ip = ms_ip_get_ip();
 
     udptty_init();
 

@@ -29,6 +29,7 @@ struct SSystemSettings {
     char *sGC;
     char *sGSM;
     char *sCFGFile;
+    char *sIP;      // -ip=: ministack address to use instead of DHCP
     int bDebug;
     int bLogo;
     int bQuickBoot;
