@@ -67,10 +67,10 @@ static void print_stats(const char *tag)
     conn_get_stats(&H.c, &s);
     printf("%s: payload=%u epoch=%u srtt_ms=%.1f rto_ms=%.1f data_rx=%u dup_rx=%u acks_tx=%u data_tx=%u "
            "retx=%u timeouts=%u hellos_tx=%u stalls=%u resumes=%u reissued=%u sessions_lost=%u "
-           "reprobes=%u unposted=%u stale=%u discarded=%u\n",
+           "reprobes=%u unposted=%u stale=%u discarded=%u keepalives=%u\n",
            tag, s.payload, s.epoch, s.srtt_us / 1000.0, s.rto_us / 1000.0, s.data_rx, s.dup_rx, s.acks_tx,
            s.data_tx, s.retx, s.timeouts, s.hellos_tx, s.stalls, s.resumes, s.reissued, s.sessions_lost,
-           s.reprobes, s.unposted, s.stale_epoch, s.discarded);
+           s.reprobes, s.unposted, s.stale_epoch, s.discarded, s.keepalives);
 }
 
 /* OPEN: returns handle >= 0 (size in *size) or < 0. Mutating (R13). */

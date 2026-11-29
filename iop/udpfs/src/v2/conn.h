@@ -57,6 +57,11 @@
 #define CONN_UPPROBE_WAIT_MAX_US 1000000u /* capped at this */
 #define CONN_MAX_WAIT_US 1000000u      /* conn_poll never asks to sleep longer */
 #define CONN_AUTH_KEY_LEN 16
+/* While UP, an ACK goes out after this long without sending anything. It
+ * keeps a NAT's mapping for us alive across a game's idle stretches (home
+ * routers forget idle UDP flows after 30 s or more) and tells the server
+ * the session is still wanted. */
+#define CONN_KEEPALIVE_US 20000000u
 
 /* Results. */
 #define CONN_OK        0
@@ -104,6 +109,7 @@ typedef struct
     uint32_t hellos_tx, stalls, resumes, sessions_lost, reissued, reprobes;
     uint32_t sack_retx;      /* fast retransmits marked by SACK holes (subset of retx) */
     uint32_t upprobes, upprobe_ok; /* M3 payload re-probes sent / answered */
+    uint32_t keepalives;     /* idle ACKs sent (CONN_KEEPALIVE_US) */
     uint32_t srtt_us, rto_us;
     uint32_t peer_ip;       /* snapshot under the same lock as the counters */
     uint16_t payload;
@@ -201,6 +207,7 @@ typedef struct
     conn_txpkt_t ring[CONN_TX_WIN];
     rto_t rto;
     uint32_t last_progress_us;
+    uint32_t last_tx_us; /* last datagram of any kind (keepalive timer) */
 
     /* requests */
     conn_slot_t slots[CONN_SLOTS];

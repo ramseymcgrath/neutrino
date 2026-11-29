@@ -20,4 +20,15 @@
  */
 int ministack_args_set_ip(const char *args, int arg_len, const char *addr, char *out, int out_size);
 
+/**
+ * Set one "name=value" argument in a module's arguments (NUL-separated
+ * strings, arg_len bytes in total; args may be NULL when arg_len is 0):
+ * every argument that starts with prefix ("server=") is dropped and
+ * prefix + value is appended.
+ *
+ * @return new length written to out, or -1 when value is empty or the
+ *         result does not fit in out
+ */
+int modargs_set(const char *args, int arg_len, const char *prefix, const char *value, char *out, int out_size);
+
 #endif

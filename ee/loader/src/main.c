@@ -139,6 +139,10 @@ void print_usage()
     printf("  -ip=<a.b.c.d>[,mask=<a.b.c.d>][,gw=<a.b.c.d>]\n");
     printf("                    Address for ministack when its config says ip=dhcp\n");
     printf("                    (a launcher passes on its own DHCP lease)\n");
+    printf("  -server=<a.b.c.d>[:port]\n");
+    printf("                    udpfs server that broadcast cannot reach (another subnet,\n");
+    printf("                    the internet); replaces server= in the config\n");
+    printf("  -key=<32 hex>     udpfs key for a server that requires one; replaces key=\n");
     printf("\n");
     printf("  --b               Break, all following parameters are passed to the ELF\n");
     printf("\n");
@@ -201,6 +205,10 @@ static int parse_cmdline_args(int argc, char *argv[], int *out_iELFArgcStart)
             sys.bQuickBoot = 1;
         else if (!strncmp(argv[i], "-ip=", 4))
             sys.sIP = &argv[i][4];
+        else if (!strncmp(argv[i], "-server=", 8))
+            sys.sServer = &argv[i][8];
+        else if (!strncmp(argv[i], "-key=", 5))
+            sys.sKey = &argv[i][5];
         else if (!strncmp(argv[i], "--b", 3)) {
             *out_iELFArgcStart = i + 1;
             break;
@@ -371,6 +379,32 @@ static void ministack_use_ip(const char *addr)
     memcpy(m->args, out, n);
     m->arg_len = n;
     printf("ministack: using ip=%s (no DHCP)\n", addr);
+}
+
+/*
+ * Set name=value (prefix "name=") on every udpfs module of the driver,
+ * replacing what its config says. The value is not printed: one is a key.
+ */
+static void udpfs_set_arg(const char *prefix, const char *value)
+{
+    char out[256]; // config.c allocates module args with 256 bytes
+    int i, n;
+
+    for (i = 0; i < drv.mod.count; i++) {
+        struct SModule *m = &drv.mod.mod[i];
+        if (m->sFileName == NULL || strncmp(m->sFileName, "udpfs_", 6) != 0)
+            continue;
+        n = modargs_set(m->args, m->arg_len, prefix, value, out, sizeof(out));
+        if (n < 0) {
+            printf("%s: cannot set %s (too long)\n", m->sFileName, prefix);
+            continue;
+        }
+        if (m->args == NULL)
+            m->args = malloc(256); // like config.c: never freed
+        memcpy(m->args, out, n);
+        m->arg_len = n;
+        printf("%s: %s set by the launcher\n", m->sFileName, prefix);
+    }
 }
 
 /*
@@ -786,6 +820,14 @@ int main(int argc, char *argv[])
      */
     if (sys.sIP != NULL)
         ministack_use_ip(sys.sIP);
+    /*
+     * ... and where it found the server. Every udpfs module gets it: the
+     * LE one that opens the files and the in-game one that reads them.
+     */
+    if (sys.sServer != NULL)
+        udpfs_set_arg("server=", sys.sServer);
+    if (sys.sKey != NULL)
+        udpfs_set_arg("key=", sys.sKey);
 
     /*
      * Load all needed files before rebooting the IOP

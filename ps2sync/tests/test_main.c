@@ -8,6 +8,7 @@
 #include "../src/manifest.h"
 #include "../src/sha256.h"
 #include "../src/sync.h"
+#include "../src/yamlcfg.h"
 #include "fakefs.h"
 
 static int g_fail, g_checks;
@@ -465,6 +466,42 @@ static int check_real(const char *txtp, const char *sump)
     return 0;
 }
 
+static int yget(const char *text, const char *name, char *out, uint32_t n)
+{
+    return yamlcfg_get(text, (uint32_t)strlen(text), name, out, n);
+}
+
+static void test_yamlcfg(void)
+{
+    static const char y[] =
+        "mode: udpfs # only this\r\n"
+        "#udpfs_server: 10.0.0.1\n"
+        "$udpfs_key: 11111111111111111111111111111111\n"
+        "  udpfs_server:   203.0.113.7:62977   # home\n"
+        "udpfs_ip: dhcp\n"
+        "udpfs_ipx: nope\n"
+        "udpfs_gw:\n"
+        "udpfs_mask:    # nothing\n"
+        "title: a#1 game # as YAML: '#' starts a comment only after a blank\n"
+        "udpfs_key: 000102030405060708090a0b0c0d0e0f";
+    char v[40];
+
+    CHECK(yget(y, "udpfs_server", v, sizeof(v)) == 1 && !strcmp(v, "203.0.113.7:62977"));
+    CHECK(yget(y, "mode", v, sizeof(v)) == 1 && !strcmp(v, "udpfs"));
+    CHECK(yget(y, "udpfs_ip", v, sizeof(v)) == 1 && !strcmp(v, "dhcp")); /* not udpfs_ipx */
+    /* last line, no newline; the disabled ($) one above does not count */
+    CHECK(yget(y, "udpfs_key", v, sizeof(v)) == 1 && !strcmp(v, "000102030405060708090a0b0c0d0e0f"));
+    CHECK(yget(y, "title", v, sizeof(v)) == 1 && !strcmp(v, "a#1 game"));
+    CHECK(yget(y, "udpfs_gw", v, sizeof(v)) == 0);   /* empty */
+    CHECK(yget(y, "udpfs_mask", v, sizeof(v)) == 0); /* only a comment */
+    CHECK(yget(y, "udpfs", v, sizeof(v)) == 0);      /* a prefix of other names */
+    CHECK(yget(y, "missing", v, sizeof(v)) == 0);
+    CHECK(yget("", "mode", v, sizeof(v)) == 0);
+    CHECK(yget(y, "udpfs_key", v, 32) == -1); /* 32 chars need 33 bytes */
+    CHECK(yget(y, "udpfs_key", v, 33) == 1);
+    CHECK(yget("a: 1\na: 2\n", "a", v, sizeof(v)) == 1 && !strcmp(v, "2")); /* last wins */
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 4 && strcmp(argv[1], "-m") == 0)
@@ -472,6 +509,7 @@ int main(int argc, char **argv)
     if (argc > 1 && strcmp(argv[1], "-v") == 0)
         g_quiet = 0;
     test_sha256();
+    test_yamlcfg();
     test_manifest();
     test_decide();
     test_sync_full();

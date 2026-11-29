@@ -900,6 +900,16 @@ static int next_tx(conn_t *c, uint32_t now, txd_t *t)
             return 1;
         }
     }
+    /* 6. Keepalive: nothing sent for CONN_KEEPALIVE_US. An ACK that repeats
+     * what the server already knows, as a delayed ACK would. */
+    if (tdiff(now, c->last_tx_us) >= (int32_t)CONN_KEEPALIVE_US) {
+        uint16_t cum;
+        uint32_t lo, hi;
+        rxmap_ack(&c->rx, &cum, &lo, &hi);
+        build_ack(c, c->rx_seen ? c->rx_high : 0, cum, lo, hi, t);
+        c->st.keepalives++;
+        return 1;
+    }
     return 0;
 }
 
@@ -1042,6 +1052,7 @@ uint32_t conn_poll(conn_t *c)
         enter(c);
         t.sign = 0;
         while (next_tx(c, now, &t)) {
+            c->last_tx_us = now;
             leave(c);
             if (t.sign) {
                 hello_sign(c);

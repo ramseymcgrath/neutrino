@@ -11,6 +11,12 @@
  *       -y       sync without asking
  *       ip=a.b.c.d  static PS2 address for ministack (default: DHCP, and
  *                   192.168.3.5 if no lease is had, so a sync still works)
+ *       server=a.b.c.d[:port]  udpfs server that broadcast cannot reach
+ *       key=<32 hex>           udpfs key for a server that requires one
+ * Without server=/key= here, udpfs_server and udpfs_key are read from the
+ * HDD's neutrino/nhddl.yaml, so a PS2 set up for a remote server syncs from
+ * it too. A static ip= cannot reach a server outside its subnet (no router
+ * is passed); DHCP gets the router with the lease.
  * Without -n/-y the pad picks: X = sync, O = dry run, TRIANGLE = exit.
  */
 #define NEWLIB_PORT_AWARE /* fileXio used directly, never mixed with newlib fds */
@@ -26,12 +32,14 @@
 #include <sifrpc.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "../../common/include/ministack_netcfg.h"
 #include "manifest.h"
 #include "sync.h"
 #include "vfs_ps2.h"
+#include "yamlcfg.h"
 
 #ifndef PS2SYNC_REV
 #define PS2SYNC_REV "dev"
@@ -240,6 +248,28 @@ static int find_drive(char *dst_root, char *bak_root, size_t n)
     return -1;
 }
 
+/*
+ * udpfs_server / udpfs_key from <dst_root>/nhddl.yaml, for whichever of the
+ * two argv did not set. A missing file or setting is normal: the server is
+ * then found by broadcast. The key is never logged.
+ */
+static void read_server_cfg(vfs_t *fs, const char *dst_root, char *server, uint32_t server_n, char *key,
+                            uint32_t key_n)
+{
+    char path[64];
+    uint8_t *buf = NULL;
+    uint32_t len = 0;
+
+    snprintf(path, sizeof(path), "%s/nhddl.yaml", dst_root);
+    if (fs->read_all(fs->ctx, path, &buf, &len, 64 * 1024) != 0)
+        return;
+    if (!server[0] && yamlcfg_get((const char *)buf, len, "udpfs_server", server, server_n) < 0)
+        logf_("nhddl.yaml: udpfs_server too long, ignored\n");
+    if (!key[0] && yamlcfg_get((const char *)buf, len, "udpfs_key", key, key_n) < 0)
+        logf_("nhddl.yaml: udpfs_key too long, ignored\n");
+    free(buf);
+}
+
 int main(int argc, char *argv[])
 {
     static manifest_t m;
@@ -247,6 +277,8 @@ int main(int argc, char *argv[])
     /* NUL-separated module arguments */
     static const char dhcp_args[] = "ip=dhcp\0dhcp_fallback=192.168.3.5";
     char ipargs[40];
+    char server[24] = "", key[33] = "", fsargs[80];
+    int fsargs_len = 0, have_drive;
     int ipargs_len = sizeof(dhcp_args), use_dhcp = 1;
     int dry = 0, ask = 1, i, r;
     vfs_t fs;
@@ -263,6 +295,10 @@ int main(int argc, char *argv[])
             strcpy(ipargs, argv[i]);
             ipargs_len = strlen(ipargs) + 1;
             use_dhcp = 0;
+        } else if (strncmp(argv[i], "server=", 7) == 0 && strlen(argv[i] + 7) < sizeof(server)) {
+            strcpy(server, argv[i] + 7);
+        } else if (strncmp(argv[i], "key=", 4) == 0 && strlen(argv[i] + 4) < sizeof(key)) {
+            strcpy(key, argv[i] + 4);
         }
     }
     if (use_dhcp)
@@ -288,12 +324,23 @@ int main(int argc, char *argv[])
     LOAD(bdm, NULL, 0);
     LOAD(bdmfs_fatfs, NULL, 0);
     LOAD(ata_bd, NULL, 0);
+    /* The drive first: its nhddl.yaml may name the server to sync from */
+    have_drive = find_drive(dst_root, bak_root, sizeof(dst_root));
+    vfs_ps2_init(&fs);
+    if (have_drive == 0)
+        read_server_cfg(&fs, dst_root, server, sizeof(server), key, sizeof(key));
+    if (server[0])
+        fsargs_len += snprintf(&fsargs[fsargs_len], sizeof(fsargs) - fsargs_len, "server=%s", server) + 1;
+    if (key[0])
+        fsargs_len += snprintf(&fsargs[fsargs_len], sizeof(fsargs) - fsargs_len, "key=%s", key) + 1;
+    if (server[0])
+        logf_("udpfs server %s%s\n", server, key[0] ? " (with key)" : "");
     LOAD(smap, NULL, 0);
     if (use_dhcp)
         logf_("Getting a PS2 address with DHCP (up to 15 s)...\n");
     if (LOAD(ministack, ipargs, ipargs_len) == 0)
         tty_ready();
-    LOAD(udpfs_ioman, NULL, 0);
+    LOAD(udpfs_ioman, fsargs_len ? fsargs : NULL, fsargs_len);
     {
         ms_netcfg_t nc;
         if (fileXioDevctl("udpfs:", UDPFS_DEVCTL_GET_NETCFG, NULL, 0, &nc, sizeof(nc)) == 0)
@@ -305,12 +352,11 @@ int main(int argc, char *argv[])
     }
     logf_("Connecting to udpfs v2 server (up to 15 s)...\n");
 
-    if (find_drive(dst_root, bak_root, sizeof(dst_root)) < 0) {
+    if (have_drive < 0) {
         g_exit_code = 2;
         finish();
     }
 
-    vfs_ps2_init(&fs);
     memset(&cfg, 0, sizeof(cfg));
     cfg.fs = &fs;
     cfg.log = logf_;

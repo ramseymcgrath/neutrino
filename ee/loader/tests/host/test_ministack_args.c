@@ -122,6 +122,28 @@ static void test_bad_spec(void)
     CHECK_EQ(ministack_args_set_ip(in, len, "255.255.255.255,mask=255.255.255.255,gw=255.255.255.2550", out, sizeof(out)), -1);
 }
 
+static void test_modargs_set(void)
+{
+    char in[256], out[256], small[20];
+    const char *a[] = {"ra=768", "server=10.0.0.1:1", "rlim=600", "server=10.0.0.2", NULL};
+    const char *w[] = {"ra=768", "rlim=600", "server=203.0.113.7:62977", NULL};
+    const char *w1[] = {"key=00ff", NULL};
+    const char *w2[] = {"ra=768", "server=10.0.0.1:1", "rlim=600", "server=10.0.0.2", "key=00ff", NULL};
+    int len = mk(in, a);
+
+    /* replaces every earlier server=, keeps the rest in order */
+    CHECK(same(out, modargs_set(in, len, "server=", "203.0.113.7:62977", out, sizeof(out)), w));
+    /* a module without arguments */
+    CHECK(same(out, modargs_set(NULL, 0, "key=", "00ff", out, sizeof(out)), w1));
+    /* a prefix is a whole name: "key=" leaves "server=" alone */
+    CHECK(same(out, modargs_set(in, len, "key=", "00ff", out, sizeof(out)), w2));
+    CHECK_EQ(modargs_set(in, len, "key=", "", out, sizeof(out)), -1);
+    CHECK_EQ(modargs_set(in, len, "key=", "00ff", small, sizeof(small)), -1);
+    /* exact fit: "ra=768\0" (7) + "k=v\0" (4) */
+    CHECK_EQ(modargs_set("ra=768", 7, "k=", "v", small, 11), 11);
+    CHECK_EQ(modargs_set("ra=768", 7, "k=", "v", small, 10), -1);
+}
+
 int main(void)
 {
     RUN(test_replaces_dhcp);
@@ -132,5 +154,6 @@ int main(void)
     RUN(test_bad_addr_and_overflow);
     RUN(test_lease_route_passed_on);
     RUN(test_bad_spec);
+    RUN(test_modargs_set);
     return DONE("test_ministack_args");
 }

@@ -606,8 +606,52 @@ static void test_no_reprobe_at_ceiling(void)
     CHECK(last_hello(NULL, NULL) < i0);
 }
 
+/* Idle while UP: one ACK to the peer every CONN_KEEPALIVE_US, none sooner,
+ * and none at all before the connection is up. */
+static void test_keepalive(void)
+{
+    conn_stats_t st;
+    uint32_t t0;
+    uint8_t type;
+    uint16_t seq;
+    int i;
+
+    up();
+    t0 = now;
+    for (i = 1; i < 20; i++) /* 19 s: nothing */
+        poll_at(t0 + (uint32_t)i * 1000000u);
+    CHECK_EQ(nsent, 0);
+    poll_at(t0 + CONN_KEEPALIVE_US);
+    CHECK_EQ(nsent, 1);
+    CHECK_EQ(sent[0].ip, SRV_IP);
+    CHECK_EQ(sent[0].port, SRV_PORT);
+    CHECK_EQ(sent[0].len, W2_ACK_LEN);
+    CHECK(w2_peek(sent[0].b, sent[0].len, &type, &seq) == W2_OK && type == W2_T_ACK);
+    /* the timer restarts from the keepalive itself */
+    poll_at(t0 + CONN_KEEPALIVE_US + 19000000u);
+    CHECK_EQ(nsent, 1);
+    poll_at(t0 + 2 * CONN_KEEPALIVE_US);
+    CHECK_EQ(nsent, 2);
+    conn_get_stats(&C, &st);
+    CHECK_EQ(st.keepalives, 2);
+
+    /* not connected: only HELLOs, however long it takes */
+    memset(&C, 0, sizeof(C));
+    nsent = 0;
+    now = 1000;
+    conn_init(&C, &OPS, 0x12345678, 200, DISC_IP, DISC_PORT);
+    conn_start(&C, 0);
+    for (i = 0; i < 60; i++)
+        poll_at(1000 + (uint32_t)i * 1000000u);
+    conn_get_stats(&C, &st);
+    CHECK_EQ(st.keepalives, 0);
+    for (i = 0; i < nsent; i++)
+        CHECK(w2_peek(sent[i].b, sent[i].len, &type, &seq) == W2_OK && type == W2_T_HELLO);
+}
+
 int main(void)
 {
+    RUN(test_keepalive);
     RUN(test_cancel_pinned_and_late_data);
     RUN(test_request_id_wrap);
     RUN(test_settle_adopt);

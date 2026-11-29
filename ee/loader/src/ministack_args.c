@@ -81,3 +81,26 @@ int ministack_args_set_ip(const char *args, int arg_len, const char *addr, char 
     }
     return n;
 }
+
+int modargs_set(const char *args, int arg_len, const char *prefix, const char *value, char *out, int out_size)
+{
+    int i, n = 0, plen = strlen(prefix), vlen = strlen(value);
+
+    if (vlen == 0)
+        return -1;
+    for (i = 0; i < arg_len; i += strlen(&args[i]) + 1) {
+        const char *a = &args[i];
+        int len = strlen(a) + 1;
+        if (!strncmp(a, prefix, plen))
+            continue;
+        if (n + len > out_size)
+            return -1;
+        memcpy(&out[n], a, len);
+        n += len;
+    }
+    if (n + plen + vlen + 1 > out_size)
+        return -1;
+    memcpy(&out[n], prefix, plen);
+    memcpy(&out[n + plen], value, vlen + 1);
+    return n + plen + vlen + 1;
+}
